@@ -1,0 +1,13 @@
+{
+  "networks": [
+    {
+      "name": "Mgmt-LAN1",
+      "host_net_uuid": "REPLACE_WITH_UUID",
+      "uplink": {
+        "interface": "vlan2",
+        "parent": "en7",
+        "vlan_id": 20
+      }
+    }
+  ]
+}

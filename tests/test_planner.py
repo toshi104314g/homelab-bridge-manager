@@ -1,0 +1,261 @@
+import contextlib
+import copy
+import importlib.util
+import io
+import json
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+
+SCRIPT_PATH = Path(__file__).resolve().parents[1] / "homelab-bridge-manager.py"
+SPEC = importlib.util.spec_from_file_location("homelab_bridge_manager", SCRIPT_PATH)
+MODULE = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(MODULE)
+
+
+UUID_A = "12345678-1234-1234-1234-123456789ABC"
+UUID_B = "87654321-4321-4321-4321-CBA987654321"
+MAC_A = "aa:bb:cc:dd:ee:01"
+MAC_B = "aa:bb:cc:dd:ee:02"
+
+
+def make_config(vlan_id=20, parent="en7"):
+    return MODULE.NetworkConfig("Mgmt-LAN1", UUID_A, "vlan2", parent, vlan_id)
+
+
+def make_state(
+    fdb=None,
+    members=None,
+    networks=None,
+    errors=None,
+    vlan_info=None,
+    interfaces=None,
+):
+    networks = networks or {UUID_A: {MAC_A}}
+    snapshot = MODULE.InterfaceSnapshot(
+        interfaces=set(interfaces or {"en7", "vlan2", "bridge100", "bridge101"}),
+        bridge_members=members
+        or {
+            "bridge100": {"vmenet0"},
+            "bridge101": {"vmenet1"},
+        },
+        fdb_entries=fdb
+        or {
+            "bridge100": [MODULE.FdbEntry(MAC_A, 1, "vmenet0", 300)],
+            "bridge101": [],
+        },
+        vlans={"vlan2": vlan_info or MODULE.VlanInfo(20, "en7")},
+        errors=list(errors or []),
+    )
+    return networks, snapshot, MODULE.resolve_discovery(networks, snapshot)
+
+
+def fdb_entry(mac=MAC_A, port="vmenet0"):
+    return MODULE.FdbEntry(mac, 1, port, 300)
+
+
+class PlannerTests(unittest.TestCase):
+    def test_plans_add_for_unique_uuid_and_unassigned_vlan(self):
+        networks, snapshot, discovery = make_state()
+
+        result = MODULE.plan_network(make_config(), networks, discovery, snapshot)
+
+        self.assertEqual(result.action, "ADD")
+        self.assertEqual(result.bridge, "bridge100")
+
+    def test_plans_noop_when_vlan_is_on_unique_matching_bridge(self):
+        networks, snapshot, discovery = make_state(
+            members={"bridge100": {"vmenet0", "vlan2"}, "bridge101": {"vmenet1"}}
+        )
+
+        result = MODULE.plan_network(make_config(), networks, discovery, snapshot)
+
+        self.assertEqual(result.action, "NOOP")
+        self.assertEqual(result.bridge, "bridge100")
+
+    def test_unknown_fdb_without_vlan_membership_waits(self):
+        networks, snapshot, discovery = make_state(fdb={"bridge100": [], "bridge101": []})
+
+        result = MODULE.plan_network(make_config(), networks, discovery, snapshot)
+
+        self.assertEqual(result.action, "WAIT")
+        self.assertIn("no learned FDB entry", result.reason)
+
+    def test_unknown_fdb_with_existing_vlan_membership_preserves_it(self):
+        networks, snapshot, discovery = make_state(
+            fdb={"bridge100": [], "bridge101": []},
+            members={"bridge100": {"vlan2"}, "bridge101": {"vmenet1"}},
+        )
+
+        result = MODULE.plan_network(make_config(), networks, discovery, snapshot)
+
+        self.assertEqual(result.action, "WAIT")
+        self.assertIn("preserving existing membership", result.reason)
+
+    def test_missing_physical_vlan_waits(self):
+        networks, snapshot, discovery = make_state(
+            interfaces={"en7", "bridge100"},
+            vlan_info=None,
+        )
+        snapshot.vlans = {}
+
+        result = MODULE.plan_network(make_config(), networks, discovery, snapshot)
+
+        self.assertEqual(result.action, "WAIT")
+
+    def test_missing_parent_interface_waits(self):
+        networks, snapshot, discovery = make_state(interfaces={"vlan2", "bridge100"})
+
+        result = MODULE.plan_network(make_config(), networks, discovery, snapshot)
+
+        self.assertEqual(result.action, "WAIT")
+        self.assertIn("parent interface en7 is not present", result.reason)
+
+    def test_incomplete_discovery_waits_even_if_a_match_was_seen(self):
+        networks, snapshot, discovery = make_state(errors=["bridge101: FDB read failed"])
+
+        result = MODULE.plan_network(make_config(), networks, discovery, snapshot)
+
+        self.assertEqual(result.action, "WAIT")
+        self.assertIn("discovery is incomplete", result.reason)
+
+    def test_duplicate_mac_across_uuids_blocks(self):
+        networks, snapshot, discovery = make_state(
+            networks={UUID_A: {MAC_A}, UUID_B: {MAC_A}}
+        )
+
+        result = MODULE.plan_network(make_config(), networks, discovery, snapshot)
+
+        self.assertEqual(result.action, "BLOCK")
+        self.assertIn("shared across HostNetUuid", result.reason)
+
+    def test_same_uuid_matching_multiple_bridges_blocks(self):
+        networks, snapshot, discovery = make_state(
+            fdb={
+                "bridge100": [fdb_entry()],
+                "bridge101": [fdb_entry(port="vmenet1")],
+            }
+        )
+
+        result = MODULE.plan_network(make_config(), networks, discovery, snapshot)
+
+        self.assertEqual(result.action, "BLOCK")
+        self.assertIn("multiple bridges", result.reason)
+
+    def test_multiple_uuids_matching_one_bridge_blocks(self):
+        networks, snapshot, discovery = make_state(
+            networks={UUID_A: {MAC_A}, UUID_B: {MAC_B}},
+            fdb={
+                "bridge100": [fdb_entry(), fdb_entry(MAC_B, "vmenet2")],
+                "bridge101": [],
+            },
+            members={"bridge100": {"vmenet0", "vmenet2"}, "bridge101": set()},
+        )
+
+        result = MODULE.plan_network(make_config(), networks, discovery, snapshot)
+
+        self.assertEqual(result.action, "BLOCK")
+        self.assertIn("multiple HostNetUuid", result.reason)
+
+    def test_fdb_port_not_listed_as_bridge_member_blocks(self):
+        networks, snapshot, discovery = make_state(
+            members={"bridge100": set(), "bridge101": {"vmenet1"}}
+        )
+
+        result = MODULE.plan_network(make_config(), networks, discovery, snapshot)
+
+        self.assertEqual(result.action, "BLOCK")
+        self.assertIn("ports not listed as bridge members", result.reason)
+
+    def test_vlan_id_mismatch_blocks(self):
+        networks, snapshot, discovery = make_state()
+
+        result = MODULE.plan_network(make_config(vlan_id=30), networks, discovery, snapshot)
+
+        self.assertEqual(result.action, "BLOCK")
+        self.assertIn("expected 30", result.reason)
+
+    def test_vlan_parent_mismatch_blocks(self):
+        networks, snapshot, discovery = make_state()
+
+        result = MODULE.plan_network(make_config(parent="en8"), networks, discovery, snapshot)
+
+        self.assertEqual(result.action, "BLOCK")
+        self.assertIn("expected en8", result.reason)
+
+    def test_vlan_already_on_different_bridge_blocks(self):
+        networks, snapshot, discovery = make_state(
+            members={"bridge100": {"vmenet0"}, "bridge101": {"vmenet1", "vlan2"}}
+        )
+
+        result = MODULE.plan_network(make_config(), networks, discovery, snapshot)
+
+        self.assertEqual(result.action, "BLOCK")
+        self.assertIn("belongs to bridge101", result.reason)
+
+    def test_vlan_on_multiple_bridges_blocks(self):
+        networks, snapshot, discovery = make_state(
+            members={
+                "bridge100": {"vmenet0", "vlan2"},
+                "bridge101": {"vmenet1", "vlan2"},
+            }
+        )
+
+        result = MODULE.plan_network(make_config(), networks, discovery, snapshot)
+
+        self.assertEqual(result.action, "BLOCK")
+        self.assertIn("multiple bridges", result.reason)
+
+    def test_planner_does_not_mutate_snapshot_or_networks(self):
+        networks, snapshot, discovery = make_state()
+        original_networks = copy.deepcopy(networks)
+        original_snapshot = copy.deepcopy(snapshot)
+
+        MODULE.plan_network(make_config(), networks, discovery, snapshot)
+
+        self.assertEqual(networks, original_networks)
+        self.assertEqual(snapshot, original_snapshot)
+
+    def test_mapping_is_recomputed_after_vm_startup(self):
+        networks, snapshot, discovery = make_state(fdb={"bridge100": [], "bridge101": []})
+        self.assertEqual(
+            MODULE.plan_network(make_config(), networks, discovery, snapshot).action,
+            "WAIT",
+        )
+
+        snapshot.fdb_entries["bridge100"] = [fdb_entry()]
+        discovery = MODULE.resolve_discovery(networks, snapshot)
+        result = MODULE.plan_network(make_config(), networks, discovery, snapshot)
+
+        self.assertEqual(result.action, "ADD")
+        self.assertEqual(result.bridge, "bridge100")
+
+    def test_cli_dry_run_prints_plan_without_executor(self):
+        networks, snapshot, _ = make_state()
+        config_data = {
+            "networks": [
+                {
+                    "name": "Mgmt-LAN1",
+                    "host_net_uuid": UUID_A,
+                    "uplink": {"interface": "vlan2", "parent": "en7", "vlan_id": 20},
+                }
+            ]
+        }
+        with tempfile.TemporaryDirectory() as temp_dir:
+            config_path = Path(temp_dir) / "networks.json"
+            config_path.write_text(json.dumps(config_data), encoding="utf-8")
+            output = io.StringIO()
+            with patch.object(MODULE, "get_vm_networks", return_value=networks), patch.object(
+                MODULE, "get_interface_snapshot", return_value=snapshot
+            ) as get_snapshot, contextlib.redirect_stdout(output):
+                exit_code = MODULE.main(["--config", str(config_path), "--dry-run"])
+
+        self.assertEqual(exit_code, 0)
+        self.assertIn("DRY-RUN Mgmt-LAN1: ADD (bridge100)", output.getvalue())
+        get_snapshot.assert_called_once_with()
+
+
+if __name__ == "__main__":
+    unittest.main()

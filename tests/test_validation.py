@@ -1,0 +1,138 @@
+import importlib.util
+import json
+import tempfile
+import unittest
+from pathlib import Path
+
+
+SCRIPT_PATH = Path(__file__).resolve().parents[1] / "homelab-bridge-manager.py"
+SPEC = importlib.util.spec_from_file_location("homelab_bridge_manager", SCRIPT_PATH)
+MODULE = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(MODULE)
+
+
+UUID_A = "12345678-1234-1234-1234-123456789abc"
+UUID_B = "87654321-4321-4321-4321-cba987654321"
+
+
+class ValidationTests(unittest.TestCase):
+    def write_config(self, value):
+        temp_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(temp_dir.cleanup)
+        path = Path(temp_dir.name) / "networks.json"
+        path.write_text(json.dumps(value), encoding="utf-8")
+        return path
+
+    def test_loads_and_normalizes_network_config(self):
+        configs = MODULE.load_network_config(
+            self.write_config(
+                {
+                    "networks": [
+                        {
+                            "name": "Mgmt-LAN1",
+                            "host_net_uuid": UUID_A,
+                            "uplink": {
+                                "interface": "vlan2",
+                                "parent": "en7",
+                                "vlan_id": 20,
+                            },
+                        }
+                    ]
+                }
+            )
+        )
+
+        self.assertEqual(
+            configs,
+            [MODULE.NetworkConfig("Mgmt-LAN1", UUID_A.upper(), "vlan2", "en7", 20)],
+        )
+
+    def test_rejects_placeholder_uuid(self):
+        path = self.write_config(
+            {
+                "networks": [
+                    {
+                        "name": "Mgmt-LAN1",
+                        "host_net_uuid": "REPLACE_WITH_UUID",
+                        "uplink": {
+                            "interface": "vlan2",
+                            "parent": "en7",
+                            "vlan_id": 20,
+                        },
+                    }
+                ]
+            }
+        )
+
+        with self.assertRaisesRegex(ValueError, "valid UUID"):
+            MODULE.load_network_config(path)
+
+    def test_rejects_invalid_vlan_id_and_boolean_vlan_id(self):
+        for vlan_id in (0, 4095, True):
+            with self.subTest(vlan_id=vlan_id):
+                path = self.write_config(
+                    {
+                        "networks": [
+                            {
+                                "name": "Mgmt-LAN1",
+                                "host_net_uuid": UUID_A,
+                                "uplink": {
+                                    "interface": "vlan2",
+                                    "parent": "en7",
+                                    "vlan_id": vlan_id,
+                                },
+                            }
+                        ]
+                    }
+                )
+                with self.assertRaisesRegex(ValueError, "vlan_id"):
+                    MODULE.load_network_config(path)
+
+    def test_rejects_duplicate_host_uuid_and_uplink(self):
+        network = {
+            "name": "Mgmt-LAN1",
+            "host_net_uuid": UUID_A,
+            "uplink": {"interface": "vlan2", "parent": "en7", "vlan_id": 20},
+        }
+        duplicate_uuid = dict(network, name="Mgmt-LAN2")
+        with self.assertRaisesRegex(ValueError, "duplicate HostNetUuid"):
+            MODULE.load_network_config(self.write_config({"networks": [network, duplicate_uuid]}))
+
+        duplicate_interface = dict(
+            network,
+            name="Mgmt-LAN2",
+            host_net_uuid=UUID_B,
+        )
+        with self.assertRaisesRegex(ValueError, "duplicate uplink interface"):
+            MODULE.load_network_config(
+                self.write_config({"networks": [network, duplicate_interface]})
+            )
+
+    def test_detects_duplicate_macs_across_host_uuids(self):
+        self.assertEqual(
+            MODULE.validate_mac_uniqueness(
+                {
+                    UUID_A: {"aa:bb:cc:dd:ee:01"},
+                    UUID_B: {"AA:BB:CC:DD:EE:01"},
+                }
+            ),
+            {"aa:bb:cc:dd:ee:01": {UUID_A, UUID_B}},
+        )
+
+    def test_reverses_uuid_to_bridge_matches(self):
+        self.assertEqual(
+            MODULE.reverse_bridge_matches(
+                {
+                    UUID_A: ["bridge100"],
+                    UUID_B: ["bridge100", "bridge101"],
+                }
+            ),
+            {
+                "bridge100": {UUID_A, UUID_B},
+                "bridge101": {UUID_B},
+            },
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()

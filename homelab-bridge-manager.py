@@ -1,27 +1,105 @@
 #!/usr/bin/env python3
-"""Discover UTM Host Only network UUIDs and their active macOS bridges."""
+"""Discover UTM Host Only bridges and safely plan physical VLAN attachment."""
 
 import argparse
+import json
 import plistlib
 import re
 import subprocess
 import sys
+import uuid as uuid_module
+from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Dict, List, Optional, Set
 
 
 DEFAULT_UTM_DOCUMENTS = (
     Path.home() / "Library/Containers/com.utmapp.UTM/Data/Documents"
 )
+IFCONFIG_TIMEOUT_SECONDS = 10
 BRIDGE_PATTERN = re.compile(r"bridge\d+")
+VLAN_INTERFACE_PATTERN = re.compile(r"vlan\d+")
 VMNET_PATTERN = re.compile(r"vmenet\d+")
 MAC_PATTERN = re.compile(r"(?:[0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}")
+INTERFACE_NAME_PATTERN = re.compile(r"[A-Za-z0-9_.-]+")
+INTERFACE_HEADER_PATTERN = re.compile(r"^([^:\s]+): flags=")
+FDB_ENTRY_PATTERN = re.compile(
+    r"^\s*(?P<mac>(?:[0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2})"
+    r"\s+Vlan(?P<vlan>\d+)\s+(?P<port>\S+)\s+"
+    r"(?P<expires>\d+|static)(?:\s+flags=.*)?\s*$",
+    re.IGNORECASE,
+)
+VLAN_INFO_PATTERN = re.compile(
+    r"\bvlan:\s*(\d+)\s+parent interface:\s*([^\s]+)",
+    re.IGNORECASE,
+)
+
+
+@dataclass(frozen=True)
+class FdbEntry:
+    mac: str
+    vlan: int
+    port: str
+    expires: int
+
+
+@dataclass(frozen=True)
+class VlanInfo:
+    vlan_id: int
+    parent: str
+
+
+@dataclass
+class InterfaceSnapshot:
+    interfaces: Set[str] = field(default_factory=set)
+    bridge_members: Dict[str, Set[str]] = field(default_factory=dict)
+    fdb_entries: Dict[str, List[FdbEntry]] = field(default_factory=dict)
+    vlans: Dict[str, VlanInfo] = field(default_factory=dict)
+    errors: List[str] = field(default_factory=list)
+
+
+@dataclass
+class DiscoveryResult:
+    matches: Dict[str, List[str]]
+    errors: List[str] = field(default_factory=list)
+    invalid_fdb_ports: Dict[str, List[str]] = field(default_factory=dict)
+
+    @property
+    def complete(self):
+        return not self.errors
+
+
+@dataclass(frozen=True)
+class NetworkConfig:
+    name: str
+    host_net_uuid: str
+    interface: str
+    parent: str
+    vlan_id: int
+
+
+@dataclass(frozen=True)
+class PlanResult:
+    action: str
+    reason: str
+    bridge: Optional[str] = None
 
 
 def ifconfig(*args):
     return subprocess.check_output(
         ["/sbin/ifconfig", *args],
         text=True,
+        timeout=IFCONFIG_TIMEOUT_SECONDS,
     )
+
+
+def normalize_uuid(value):
+    if not isinstance(value, str):
+        return None
+    try:
+        return str(uuid_module.UUID(value)).upper()
+    except (ValueError, AttributeError):
+        return None
 
 
 def config_files(vm_directories):
@@ -52,32 +130,129 @@ def get_vm_networks(vm_directories):
         with config_path.open("rb") as config_file:
             data = plistlib.load(config_file)
 
-        for nic in data.get("Network", []):
+        if not isinstance(data, dict):
+            raise ValueError(f"UTM configuration is not a dictionary: {config_path}")
+        nic_entries = data.get("Network", [])
+        if not isinstance(nic_entries, list):
+            raise ValueError(f"UTM Network setting is not a list: {config_path}")
+
+        for nic in nic_entries:
             if not isinstance(nic, dict) or nic.get("Mode") != "Host":
                 continue
 
-            uuid = nic.get("HostNetUuid")
+            host_net_uuid = normalize_uuid(nic.get("HostNetUuid"))
             mac = nic.get("MacAddress")
-            if not isinstance(uuid, str) or not uuid.strip():
+            if not host_net_uuid:
                 continue
             if not isinstance(mac, str) or not MAC_PATTERN.fullmatch(mac):
                 continue
 
-            networks.setdefault(uuid.upper(), set()).add(mac.lower())
+            networks.setdefault(host_net_uuid, set()).add(mac.lower())
     return networks
 
 
-def parse_bridge_fdb(output):
-    macs = set()
+def parse_fdb_entries(output):
+    entries = []
     for line in output.splitlines():
-        fields = line.split()
-        if (
-            len(fields) >= 3
-            and MAC_PATTERN.fullmatch(fields[0])
-            and VMNET_PATTERN.fullmatch(fields[2])
-        ):
-            macs.add(fields[0].lower())
-    return macs
+        match = FDB_ENTRY_PATTERN.fullmatch(line)
+        if not match:
+            continue
+        expires = match.group("expires")
+        entries.append(
+            FdbEntry(
+                mac=match.group("mac").lower(),
+                vlan=int(match.group("vlan")),
+                port=match.group("port"),
+                expires=0 if expires.lower() == "static" else int(expires),
+            )
+        )
+    return entries
+
+
+def parse_bridge_fdb(output):
+    return {
+        entry.mac
+        for entry in parse_fdb_entries(output)
+        if VMNET_PATTERN.fullmatch(entry.port)
+    }
+
+
+def parse_bridge_members(section):
+    members = set()
+    for line in section.splitlines():
+        match = re.search(r"\bmember:\s*(\S+)", line)
+        if match:
+            members.add(match.group(1))
+    return members
+
+
+def parse_vlan_info(section):
+    match = VLAN_INFO_PATTERN.search(section)
+    if not match:
+        return None
+    return VlanInfo(vlan_id=int(match.group(1)), parent=match.group(2))
+
+
+def _interface_sections(output):
+    sections = {}
+    current_name = None
+    current_lines = []
+
+    for line in output.splitlines():
+        match = INTERFACE_HEADER_PATTERN.match(line)
+        if match:
+            if current_name is not None:
+                sections[current_name] = "\n".join(current_lines)
+            current_name = match.group(1)
+            current_lines = [line]
+        elif current_name is not None:
+            current_lines.append(line)
+
+    if current_name is not None:
+        sections[current_name] = "\n".join(current_lines)
+    return sections
+
+
+def parse_interface_snapshot(output):
+    sections = _interface_sections(output)
+    snapshot = InterfaceSnapshot(interfaces=set(sections))
+
+    if not sections:
+        snapshot.errors.append("ifconfig -a returned no interface records")
+        return snapshot
+
+    for name, section in sections.items():
+        if BRIDGE_PATTERN.fullmatch(name):
+            snapshot.bridge_members[name] = parse_bridge_members(section)
+            snapshot.fdb_entries[name] = []
+
+        if VLAN_INTERFACE_PATTERN.fullmatch(name):
+            vlan_info = parse_vlan_info(section)
+            if vlan_info is None:
+                snapshot.errors.append(f"{name}: could not parse VLAN ID and parent")
+            else:
+                snapshot.vlans[name] = vlan_info
+
+    return snapshot
+
+
+def get_interface_snapshot():
+    snapshot = parse_interface_snapshot(ifconfig("-a"))
+    for bridge in sorted(snapshot.bridge_members):
+        try:
+            output = ifconfig(bridge, "addr")
+        except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as error:
+            snapshot.errors.append(f"{bridge}: could not read FDB: {error}")
+            continue
+
+        entries = parse_fdb_entries(output)
+        snapshot.fdb_entries[bridge] = entries
+        for line in output.splitlines():
+            if MAC_PATTERN.match(line.strip()) and not FDB_ENTRY_PATTERN.fullmatch(line):
+                snapshot.errors.append(
+                    f"{bridge}: could not parse FDB entry: {line.strip()}"
+                )
+    return snapshot
 
 
 def get_bridge_fdb():
@@ -87,10 +262,11 @@ def get_bridge_fdb():
             continue
         try:
             bridges[interface] = parse_bridge_fdb(ifconfig(interface, "addr"))
-        except subprocess.CalledProcessError:
-            # A UTM bridge can disappear between listing interfaces and reading its FDB.
+        except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as error:
+            # Keep the legacy discovery command resilient to a bridge disappearing.
             print(
-                f"warning: bridge disappeared while reading its FDB: {interface}",
+                f"warning: bridge disappeared or FDB could not be read for "
+                f"{interface}: {error}",
                 file=sys.stderr,
             )
             continue
@@ -99,8 +275,8 @@ def get_bridge_fdb():
 
 def discover_bridges(networks, bridges):
     matches = {}
-    for uuid, macs in networks.items():
-        matches[uuid] = sorted(
+    for host_net_uuid, macs in networks.items():
+        matches[host_net_uuid] = sorted(
             bridge
             for bridge, fdb in bridges.items()
             if macs & fdb
@@ -108,8 +284,234 @@ def discover_bridges(networks, bridges):
     return matches
 
 
+def resolve_discovery(networks, snapshot):
+    matches = {host_net_uuid: set() for host_net_uuid in networks}
+    invalid_fdb_ports = {}
+
+    for bridge, entries in snapshot.fdb_entries.items():
+        members = snapshot.bridge_members.get(bridge, set())
+        for entry in entries:
+            for host_net_uuid, macs in networks.items():
+                if entry.mac not in macs:
+                    continue
+                matches[host_net_uuid].add(bridge)
+                if entry.port not in members:
+                    invalid_fdb_ports.setdefault(host_net_uuid, []).append(
+                        f"{bridge}/{entry.port}"
+                    )
+
+    return DiscoveryResult(
+        matches={
+            host_net_uuid: sorted(bridges)
+            for host_net_uuid, bridges in matches.items()
+        },
+        errors=list(snapshot.errors),
+        invalid_fdb_ports=invalid_fdb_ports,
+    )
+
+
+def reverse_bridge_matches(matches):
+    result = {}
+    for host_net_uuid, bridges in matches.items():
+        for bridge in bridges:
+            result.setdefault(bridge, set()).add(host_net_uuid)
+    return result
+
+
+def validate_mac_uniqueness(networks):
+    mac_owners = {}
+    for host_net_uuid, macs in networks.items():
+        for mac in macs:
+            mac_owners.setdefault(mac.lower(), set()).add(host_net_uuid)
+    return {
+        mac: owners
+        for mac, owners in mac_owners.items()
+        if len(owners) > 1
+    }
+
+
+def load_network_config(config_path):
+    with config_path.open("r", encoding="utf-8") as config_file:
+        data = json.load(config_file)
+    if not isinstance(data, dict) or not isinstance(data.get("networks"), list):
+        raise ValueError("configuration must contain a 'networks' list")
+    if not data["networks"]:
+        raise ValueError("configuration 'networks' list must not be empty")
+
+    configs = []
+    seen_names = set()
+    seen_uuids = set()
+    seen_interfaces = set()
+
+    for index, item in enumerate(data["networks"]):
+        prefix = f"networks[{index}]"
+        if not isinstance(item, dict):
+            raise ValueError(f"{prefix} must be an object")
+
+        name = item.get("name")
+        host_net_uuid = normalize_uuid(item.get("host_net_uuid"))
+        uplink = item.get("uplink")
+        if not isinstance(name, str) or not name.strip():
+            raise ValueError(f"{prefix}.name must be a non-empty string")
+        if host_net_uuid is None:
+            raise ValueError(f"{prefix}.host_net_uuid must be a valid UUID")
+        if not isinstance(uplink, dict):
+            raise ValueError(f"{prefix}.uplink must be an object")
+
+        interface = uplink.get("interface")
+        parent = uplink.get("parent")
+        vlan_id = uplink.get("vlan_id")
+        if not isinstance(interface, str) or not INTERFACE_NAME_PATTERN.fullmatch(interface):
+            raise ValueError(f"{prefix}.uplink.interface is invalid")
+        if not isinstance(parent, str) or not INTERFACE_NAME_PATTERN.fullmatch(parent):
+            raise ValueError(f"{prefix}.uplink.parent is invalid")
+        if isinstance(vlan_id, bool) or not isinstance(vlan_id, int) or not 1 <= vlan_id <= 4094:
+            raise ValueError(f"{prefix}.uplink.vlan_id must be between 1 and 4094")
+        if interface == parent:
+            raise ValueError(f"{prefix}.uplink.interface and parent must differ")
+        if name in seen_names:
+            raise ValueError(f"duplicate network name: {name}")
+        if host_net_uuid in seen_uuids:
+            raise ValueError(f"duplicate HostNetUuid: {host_net_uuid}")
+        if interface in seen_interfaces:
+            raise ValueError(f"duplicate uplink interface: {interface}")
+
+        seen_names.add(name)
+        seen_uuids.add(host_net_uuid)
+        seen_interfaces.add(interface)
+        configs.append(
+            NetworkConfig(
+                name=name.strip(),
+                host_net_uuid=host_net_uuid,
+                interface=interface,
+                parent=parent,
+                vlan_id=vlan_id,
+            )
+        )
+    return configs
+
+
+def plan_network(config, networks, discovery, snapshot):
+    if not discovery.complete:
+        return PlanResult(
+            "WAIT",
+            "discovery is incomplete: " + "; ".join(discovery.errors),
+        )
+
+    if config.interface not in snapshot.interfaces:
+        return PlanResult("WAIT", f"uplink {config.interface} is not present")
+
+    vlan_info = snapshot.vlans.get(config.interface)
+    if vlan_info is None:
+        return PlanResult("WAIT", f"VLAN information for {config.interface} is unavailable")
+    if vlan_info.vlan_id != config.vlan_id:
+        return PlanResult(
+            "BLOCK",
+            f"{config.interface} has VLAN ID {vlan_info.vlan_id}, expected {config.vlan_id}",
+        )
+    if vlan_info.parent != config.parent:
+        return PlanResult(
+            "BLOCK",
+            f"{config.interface} parent is {vlan_info.parent}, expected {config.parent}",
+        )
+    if config.parent not in snapshot.interfaces:
+        return PlanResult("WAIT", f"parent interface {config.parent} is not present")
+
+    connected_bridges = sorted(
+        bridge
+        for bridge, members in snapshot.bridge_members.items()
+        if config.interface in members
+    )
+    if len(connected_bridges) > 1:
+        return PlanResult(
+            "BLOCK",
+            f"{config.interface} is a member of multiple bridges: "
+            + ", ".join(connected_bridges),
+        )
+
+    duplicate_macs = validate_mac_uniqueness(networks)
+    duplicate_owners = set()
+    for owners in duplicate_macs.values():
+        duplicate_owners.update(owners)
+    if config.host_net_uuid in duplicate_owners:
+        return PlanResult(
+            "BLOCK",
+            f"one or more MAC addresses are shared across HostNetUuid values for "
+            f"{config.host_net_uuid}",
+        )
+
+    invalid_ports = discovery.invalid_fdb_ports.get(config.host_net_uuid, [])
+    if invalid_ports:
+        return PlanResult(
+            "BLOCK",
+            "matching FDB entries use ports not listed as bridge members: "
+            + ", ".join(sorted(set(invalid_ports))),
+        )
+
+    candidates = discovery.matches.get(config.host_net_uuid, [])
+    if len(candidates) > 1:
+        return PlanResult(
+            "BLOCK",
+            f"{config.host_net_uuid} matches multiple bridges: "
+            + ", ".join(candidates),
+        )
+    if not candidates:
+        if connected_bridges:
+            return PlanResult(
+                "WAIT",
+                f"{config.host_net_uuid} is UNKNOWN; preserving existing membership "
+                f"on {connected_bridges[0]}",
+                bridge=connected_bridges[0],
+            )
+        return PlanResult(
+            "WAIT",
+            f"{config.host_net_uuid} has no learned FDB entry",
+        )
+
+    bridge = candidates[0]
+    bridge_owners = reverse_bridge_matches(discovery.matches).get(bridge, set())
+    if len(bridge_owners) > 1:
+        return PlanResult(
+            "BLOCK",
+            f"{bridge} matches multiple HostNetUuid values: "
+            + ", ".join(sorted(bridge_owners)),
+            bridge=bridge,
+        )
+
+    if connected_bridges:
+        current_bridge = connected_bridges[0]
+        if current_bridge != bridge:
+            return PlanResult(
+                "BLOCK",
+                f"{config.interface} belongs to {current_bridge}, not {bridge}",
+                bridge=bridge,
+            )
+        return PlanResult(
+            "NOOP",
+            f"{config.interface} is already a member of the uniquely matched bridge",
+            bridge=bridge,
+        )
+
+    return PlanResult(
+        "ADD",
+        f"{config.interface} is unassigned and {bridge} is the unique match",
+        bridge=bridge,
+    )
+
+
+def format_plan(config, result):
+    bridge = f" ({result.bridge})" if result.bridge else ""
+    return f"DRY-RUN {config.name}: {result.action}{bridge} - {result.reason}"
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--config", type=Path, help="network planner JSON configuration")
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="print plans only; no network changes are ever executed",
+    )
     parser.add_argument(
         "--vm-dir",
         action="append",
@@ -121,25 +523,62 @@ def main(argv=None):
         ),
     )
     args = parser.parse_args(argv)
+    if args.config is not None and not args.dry_run:
+        parser.error("--config requires --dry-run")
+    if args.dry_run and args.config is None:
+        parser.error("--dry-run requires --config")
+
     vm_directories = args.vm_directories or [DEFAULT_UTM_DOCUMENTS]
+
+    if args.config is not None:
+        try:
+            configs = load_network_config(args.config)
+        except (OSError, json.JSONDecodeError, ValueError) as error:
+            parser.error(str(error))
+
+        try:
+            networks = get_vm_networks(vm_directories)
+            snapshot = get_interface_snapshot()
+            discovery = resolve_discovery(networks, snapshot)
+        except (
+            OSError,
+            plistlib.InvalidFileException,
+            subprocess.CalledProcessError,
+            subprocess.TimeoutExpired,
+            ValueError,
+        ) as error:
+            snapshot = InterfaceSnapshot(errors=[str(error)])
+            discovery = DiscoveryResult(matches={}, errors=[str(error)])
+            networks = {}
+
+        for config in configs:
+            print(format_plan(config, plan_network(config, networks, discovery, snapshot)))
+        return 0
 
     try:
         networks = get_vm_networks(vm_directories)
         bridges = get_bridge_fdb()
-    except (OSError, plistlib.InvalidFileException, subprocess.CalledProcessError, ValueError) as error:
+    except (
+        OSError,
+        plistlib.InvalidFileException,
+        subprocess.CalledProcessError,
+        subprocess.TimeoutExpired,
+        RuntimeError,
+        ValueError,
+    ) as error:
         parser.error(str(error))
 
     if not networks:
         print("No UTM Host Only networks found.")
         return 0
 
-    for uuid, candidates in sorted(discover_bridges(networks, bridges).items()):
+    for host_net_uuid, candidates in sorted(discover_bridges(networks, bridges).items()):
         if len(candidates) == 1:
-            print(f"{uuid} -> {candidates[0]}")
+            print(f"{host_net_uuid} -> {candidates[0]}")
         elif not candidates:
-            print(f"{uuid} -> UNKNOWN")
+            print(f"{host_net_uuid} -> UNKNOWN")
         else:
-            print(f"{uuid} -> AMBIGUOUS {', '.join(candidates)}")
+            print(f"{host_net_uuid} -> AMBIGUOUS {', '.join(candidates)}")
     return 0
 
 
