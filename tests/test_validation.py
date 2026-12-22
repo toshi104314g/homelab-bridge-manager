@@ -1,5 +1,6 @@
 import importlib.util
 import json
+import plistlib
 import tempfile
 import unittest
 from pathlib import Path
@@ -46,6 +47,49 @@ class ValidationTests(unittest.TestCase):
             configs,
             [MODULE.NetworkConfig("Mgmt-LAN1", UUID_A.upper(), "vlan2", "en7", 20)],
         )
+
+    def test_strict_vm_discovery_rejects_malformed_host_nic(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            bundle = Path(temp_dir) / "broken.utm"
+            bundle.mkdir()
+            with (bundle / "config.plist").open("wb") as config_file:
+                plistlib.dump(
+                    {
+                        "Network": [
+                            {"Mode": "Host", "HostNetUuid": UUID_A}
+                        ]
+                    },
+                    config_file,
+                )
+
+            with self.assertRaisesRegex(ValueError, "invalid MacAddress"):
+                MODULE.get_vm_networks([Path(temp_dir)], strict=True)
+
+    def test_strict_vm_discovery_ignores_valid_non_host_nic(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            bundle = Path(temp_dir) / "vm.utm"
+            bundle.mkdir()
+            with (bundle / "config.plist").open("wb") as config_file:
+                plistlib.dump(
+                    {
+                        "Network": [
+                            {"Mode": "Emulated", "MacAddress": "AA:BB:CC:DD:EE:FF"}
+                        ]
+                    },
+                    config_file,
+                )
+
+            self.assertEqual(
+                MODULE.get_vm_networks([Path(temp_dir)], strict=True),
+                {},
+            )
+
+    def test_strict_vm_discovery_rejects_bundle_without_config_plist(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            (Path(temp_dir) / "broken.utm").mkdir()
+
+            with self.assertRaisesRegex(FileNotFoundError, "config.plist"):
+                MODULE.get_vm_networks([Path(temp_dir)], strict=True)
 
     def test_rejects_placeholder_uuid(self):
         path = self.write_config(
@@ -106,6 +150,40 @@ class ValidationTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "duplicate uplink interface"):
             MODULE.load_network_config(
                 self.write_config({"networks": [network, duplicate_interface]})
+            )
+
+    def test_strips_network_names_before_duplicate_validation(self):
+        network = {
+            "name": "Mgmt-LAN1 ",
+            "host_net_uuid": UUID_A,
+            "uplink": {"interface": "vlan2", "parent": "en7", "vlan_id": 20},
+        }
+        duplicate = {
+            "name": "Mgmt-LAN1",
+            "host_net_uuid": UUID_B,
+            "uplink": {"interface": "vlan20", "parent": "en7", "vlan_id": 30},
+        }
+
+        with self.assertRaisesRegex(ValueError, "duplicate network name"):
+            MODULE.load_network_config(
+                self.write_config({"networks": [network, duplicate]})
+            )
+
+    def test_rejects_duplicate_parent_and_vlan_id(self):
+        network = {
+            "name": "Mgmt-LAN1",
+            "host_net_uuid": UUID_A,
+            "uplink": {"interface": "vlan2", "parent": "en7", "vlan_id": 20},
+        }
+        duplicate_pair = {
+            "name": "Mgmt-LAN2",
+            "host_net_uuid": UUID_B,
+            "uplink": {"interface": "vlan20", "parent": "en7", "vlan_id": 20},
+        }
+
+        with self.assertRaisesRegex(ValueError, "duplicate parent interface and VLAN ID"):
+            MODULE.load_network_config(
+                self.write_config({"networks": [network, duplicate_pair]})
             )
 
     def test_detects_duplicate_macs_across_host_uuids(self):

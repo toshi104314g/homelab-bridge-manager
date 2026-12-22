@@ -58,7 +58,12 @@ def fdb_entry(mac=MAC_A, port="vmenet0"):
 
 class PlannerTests(unittest.TestCase):
     def test_plans_add_for_unique_uuid_and_unassigned_vlan(self):
-        networks, snapshot, discovery = make_state()
+        networks, snapshot, discovery = make_state(
+            members={
+                "bridge100": {"vmenet0", "vmenet2"},
+                "bridge101": {"vmenet1"},
+            }
+        )
 
         result = MODULE.plan_network(make_config(), networks, discovery, snapshot)
 
@@ -169,6 +174,20 @@ class PlannerTests(unittest.TestCase):
         self.assertEqual(result.action, "BLOCK")
         self.assertIn("ports not listed as bridge members", result.reason)
 
+    def test_matching_mac_learned_on_physical_vlan_port_is_not_a_bridge_match(self):
+        networks, snapshot, discovery = make_state(
+            fdb={
+                "bridge100": [fdb_entry(port="vlan2")],
+                "bridge101": [],
+            },
+            members={"bridge100": {"vlan2"}, "bridge101": {"vmenet1"}},
+        )
+
+        self.assertEqual(discovery.matches[UUID_A], [])
+        result = MODULE.plan_network(make_config(), networks, discovery, snapshot)
+
+        self.assertEqual(result.action, "WAIT")
+
     def test_vlan_id_mismatch_blocks(self):
         networks, snapshot, discovery = make_state()
 
@@ -207,6 +226,23 @@ class PlannerTests(unittest.TestCase):
 
         self.assertEqual(result.action, "BLOCK")
         self.assertIn("multiple bridges", result.reason)
+
+    def test_target_bridge_blocks_unexpected_physical_vlan_or_feth_member(self):
+        for unexpected_member in ("vlan1", "en7", "feth1"):
+            with self.subTest(unexpected_member=unexpected_member):
+                networks, snapshot, discovery = make_state(
+                    members={
+                        "bridge100": {"vmenet0", unexpected_member},
+                        "bridge101": {"vmenet1"},
+                    }
+                )
+
+                result = MODULE.plan_network(
+                    make_config(), networks, discovery, snapshot
+                )
+
+                self.assertEqual(result.action, "BLOCK")
+                self.assertIn(unexpected_member, result.reason)
 
     def test_planner_does_not_mutate_snapshot_or_networks(self):
         networks, snapshot, discovery = make_state()
@@ -255,6 +291,33 @@ class PlannerTests(unittest.TestCase):
         self.assertEqual(exit_code, 0)
         self.assertIn("DRY-RUN Mgmt-LAN1: ADD (bridge100)", output.getvalue())
         get_snapshot.assert_called_once_with()
+
+    def test_cli_malformed_host_nic_fails_closed_with_wait(self):
+        config_data = {
+            "networks": [
+                {
+                    "name": "Mgmt-LAN1",
+                    "host_net_uuid": UUID_A,
+                    "uplink": {"interface": "vlan2", "parent": "en7", "vlan_id": 20},
+                }
+            ]
+        }
+        with tempfile.TemporaryDirectory() as temp_dir:
+            config_path = Path(temp_dir) / "networks.json"
+            config_path.write_text(json.dumps(config_data), encoding="utf-8")
+            output = io.StringIO()
+            with patch.object(
+                MODULE,
+                "get_vm_networks",
+                side_effect=ValueError("invalid Host NIC config"),
+            ), patch.object(MODULE, "get_interface_snapshot"), contextlib.redirect_stdout(
+                output
+            ):
+                exit_code = MODULE.main(["--config", str(config_path), "--dry-run"])
+
+        self.assertEqual(exit_code, 0)
+        self.assertIn("DRY-RUN Mgmt-LAN1: WAIT", output.getvalue())
+        self.assertIn("invalid Host NIC config", output.getvalue())
 
 
 if __name__ == "__main__":

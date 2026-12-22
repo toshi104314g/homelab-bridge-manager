@@ -41,6 +41,7 @@ class FdbEntry:
     vlan: int
     port: str
     expires: int
+    is_static: bool = False
 
 
 @dataclass(frozen=True)
@@ -102,7 +103,7 @@ def normalize_uuid(value):
         return None
 
 
-def config_files(vm_directories):
+def config_files(vm_directories, strict=False):
     paths = set()
     for directory in vm_directories:
         if not directory.exists():
@@ -115,18 +116,23 @@ def config_files(vm_directories):
             config = directory / "config.plist"
             if config.is_file():
                 paths.add(config.resolve())
+            elif strict:
+                raise FileNotFoundError(f"UTM configuration file not found: {config}")
         else:
-            paths.update(
-                path.resolve()
-                for path in directory.glob("*.utm/config.plist")
-                if path.is_file()
-            )
+            for bundle in directory.glob("*.utm"):
+                config = bundle / "config.plist"
+                if config.is_file():
+                    paths.add(config.resolve())
+                elif strict:
+                    raise FileNotFoundError(
+                        f"UTM configuration file not found: {config}"
+                    )
     return sorted(paths)
 
 
-def get_vm_networks(vm_directories):
+def get_vm_networks(vm_directories, strict=False):
     networks = {}
-    for config_path in config_files(vm_directories):
+    for config_path in config_files(vm_directories, strict=strict):
         with config_path.open("rb") as config_file:
             data = plistlib.load(config_file)
 
@@ -137,14 +143,31 @@ def get_vm_networks(vm_directories):
             raise ValueError(f"UTM Network setting is not a list: {config_path}")
 
         for nic in nic_entries:
-            if not isinstance(nic, dict) or nic.get("Mode") != "Host":
+            if not isinstance(nic, dict):
+                if strict:
+                    raise ValueError(f"invalid NIC entry in {config_path}")
+                continue
+            mode = nic.get("Mode")
+            if mode != "Host":
+                if strict and ("HostNetUuid" in nic or "Mode" not in nic):
+                    raise ValueError(
+                        f"Host NIC is missing Mode='Host' in {config_path}"
+                    )
                 continue
 
             host_net_uuid = normalize_uuid(nic.get("HostNetUuid"))
             mac = nic.get("MacAddress")
             if not host_net_uuid:
+                if strict:
+                    raise ValueError(
+                        f"Host NIC has an invalid HostNetUuid in {config_path}"
+                    )
                 continue
             if not isinstance(mac, str) or not MAC_PATTERN.fullmatch(mac):
+                if strict:
+                    raise ValueError(
+                        f"Host NIC has an invalid MacAddress in {config_path}"
+                    )
                 continue
 
             networks.setdefault(host_net_uuid, set()).add(mac.lower())
@@ -158,12 +181,14 @@ def parse_fdb_entries(output):
         if not match:
             continue
         expires = match.group("expires")
+        is_static = expires.lower() == "static"
         entries.append(
             FdbEntry(
                 mac=match.group("mac").lower(),
                 vlan=int(match.group("vlan")),
                 port=match.group("port"),
-                expires=0 if expires.lower() == "static" else int(expires),
+                expires=0 if is_static else int(expires),
+                is_static=is_static,
             )
         )
     return entries
@@ -294,11 +319,14 @@ def resolve_discovery(networks, snapshot):
             for host_net_uuid, macs in networks.items():
                 if entry.mac not in macs:
                     continue
-                matches[host_net_uuid].add(bridge)
                 if entry.port not in members:
                     invalid_fdb_ports.setdefault(host_net_uuid, []).append(
                         f"{bridge}/{entry.port}"
                     )
+                    continue
+                if not VMNET_PATTERN.fullmatch(entry.port):
+                    continue
+                matches[host_net_uuid].add(bridge)
 
     return DiscoveryResult(
         matches={
@@ -342,6 +370,7 @@ def load_network_config(config_path):
     seen_names = set()
     seen_uuids = set()
     seen_interfaces = set()
+    seen_parent_vlans = set()
 
     for index, item in enumerate(data["networks"]):
         prefix = f"networks[{index}]"
@@ -353,6 +382,7 @@ def load_network_config(config_path):
         uplink = item.get("uplink")
         if not isinstance(name, str) or not name.strip():
             raise ValueError(f"{prefix}.name must be a non-empty string")
+        name = name.strip()
         if host_net_uuid is None:
             raise ValueError(f"{prefix}.host_net_uuid must be a valid UUID")
         if not isinstance(uplink, dict):
@@ -375,10 +405,16 @@ def load_network_config(config_path):
             raise ValueError(f"duplicate HostNetUuid: {host_net_uuid}")
         if interface in seen_interfaces:
             raise ValueError(f"duplicate uplink interface: {interface}")
+        parent_vlan = (parent, vlan_id)
+        if parent_vlan in seen_parent_vlans:
+            raise ValueError(
+                f"duplicate parent interface and VLAN ID: {parent} / {vlan_id}"
+            )
 
         seen_names.add(name)
         seen_uuids.add(host_net_uuid)
         seen_interfaces.add(interface)
+        seen_parent_vlans.add(parent_vlan)
         configs.append(
             NetworkConfig(
                 name=name.strip(),
@@ -478,6 +514,25 @@ def plan_network(config, networks, discovery, snapshot):
             bridge=bridge,
         )
 
+    members = snapshot.bridge_members.get(bridge)
+    if members is None:
+        return PlanResult(
+            "BLOCK",
+            f"{bridge} is not present in the interface snapshot",
+            bridge=bridge,
+        )
+    unexpected_members = {
+        member
+        for member in members
+        if not VMNET_PATTERN.fullmatch(member) and member != config.interface
+    }
+    if unexpected_members:
+        return PlanResult(
+            "BLOCK",
+            "unexpected bridge members: " + ", ".join(sorted(unexpected_members)),
+            bridge=bridge,
+        )
+
     if connected_bridges:
         current_bridge = connected_bridges[0]
         if current_bridge != bridge:
@@ -537,7 +592,7 @@ def main(argv=None):
             parser.error(str(error))
 
         try:
-            networks = get_vm_networks(vm_directories)
+            networks = get_vm_networks(vm_directories, strict=True)
             snapshot = get_interface_snapshot()
             discovery = resolve_discovery(networks, snapshot)
         except (

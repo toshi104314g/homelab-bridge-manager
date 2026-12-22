@@ -26,14 +26,16 @@ class InterfaceSnapshotTests(unittest.TestCase):
     def test_parses_fdb_entry_details(self):
         entries = MODULE.parse_fdb_entries(
             "6a:2b:82:7f:3d:a2 Vlan1 vmenet0 644 flags=0<>\n"
-            "aa:bb:cc:dd:ee:ff Vlan20 vlan2 static flags=0<STATIC>"
+            "aa:bb:cc:dd:ee:ff Vlan20 vlan2 static flags=0<STATIC>\n"
+            "aa:bb:cc:dd:ee:02 Vlan1 vmenet1 0 flags=0<>"
         )
 
         self.assertEqual(
             entries,
             [
                 MODULE.FdbEntry("6a:2b:82:7f:3d:a2", 1, "vmenet0", 644),
-                MODULE.FdbEntry("aa:bb:cc:dd:ee:ff", 20, "vlan2", 0),
+                MODULE.FdbEntry("aa:bb:cc:dd:ee:ff", 20, "vlan2", 0, True),
+                MODULE.FdbEntry("aa:bb:cc:dd:ee:02", 1, "vmenet1", 0, False),
             ],
         )
 
