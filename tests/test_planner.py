@@ -59,6 +59,10 @@ def fdb_entry(mac=MAC_A, port="vmenet0"):
 class PlannerTests(unittest.TestCase):
     def test_plans_add_for_unique_uuid_and_unassigned_vlan(self):
         networks, snapshot, discovery = make_state(
+            fdb={
+                "bridge100": [fdb_entry(), fdb_entry(port="vmenet2")],
+                "bridge101": [],
+            },
             members={
                 "bridge100": {"vmenet0", "vmenet2"},
                 "bridge101": {"vmenet1"},
@@ -88,6 +92,23 @@ class PlannerTests(unittest.TestCase):
         self.assertEqual(result.action, "WAIT")
         self.assertIn("no learned FDB entry", result.reason)
 
+    def test_expired_or_static_fdb_entries_cannot_authorize_add(self):
+        entries = (
+            MODULE.FdbEntry(MAC_A, 1, "vmenet0", 0, False),
+            MODULE.FdbEntry(MAC_A, 1, "vmenet0", 0, True),
+        )
+        for entry in entries:
+            with self.subTest(entry=entry):
+                networks, snapshot, discovery = make_state(
+                    fdb={"bridge100": [entry], "bridge101": []}
+                )
+
+                result = MODULE.plan_network(
+                    make_config(), networks, discovery, snapshot
+                )
+
+                self.assertEqual(result.action, "WAIT")
+
     def test_unknown_fdb_with_existing_vlan_membership_preserves_it(self):
         networks, snapshot, discovery = make_state(
             fdb={"bridge100": [], "bridge101": []},
@@ -109,6 +130,52 @@ class PlannerTests(unittest.TestCase):
         result = MODULE.plan_network(make_config(), networks, discovery, snapshot)
 
         self.assertEqual(result.action, "WAIT")
+
+    def test_unverified_vmenet_member_waits(self):
+        networks, snapshot, discovery = make_state(
+            members={
+                "bridge100": {"vmenet0", "vmenet2"},
+                "bridge101": {"vmenet1"},
+            }
+        )
+
+        result = MODULE.plan_network(make_config(), networks, discovery, snapshot)
+
+        self.assertEqual(result.action, "WAIT")
+        self.assertIn("vmenet2", result.reason)
+
+    def test_unknown_additional_mac_on_confirmed_vmenet_is_not_a_conflict(self):
+        networks, snapshot, discovery = make_state(
+            fdb={
+                "bridge100": [
+                    fdb_entry(),
+                    fdb_entry(mac="00:00:5e:00:01:14"),
+                ],
+                "bridge101": [],
+            }
+        )
+
+        result = MODULE.plan_network(make_config(), networks, discovery, snapshot)
+
+        self.assertEqual(result.action, "ADD")
+
+    def test_nonmember_fdb_port_for_another_uuid_blocks_target_bridge(self):
+        networks, snapshot, discovery = make_state(
+            networks={UUID_A: {MAC_A}, UUID_B: {MAC_B}},
+            fdb={
+                "bridge100": [
+                    fdb_entry(),
+                    fdb_entry(mac=MAC_B, port="vmenet9"),
+                ],
+                "bridge101": [],
+            },
+            members={"bridge100": {"vmenet0"}, "bridge101": {"vmenet1"}},
+        )
+
+        result = MODULE.plan_network(make_config(), networks, discovery, snapshot)
+
+        self.assertEqual(result.action, "BLOCK")
+        self.assertIn("FDB ports are not bridge members", result.reason)
 
     def test_missing_parent_interface_waits(self):
         networks, snapshot, discovery = make_state(interfaces={"vlan2", "bridge100"})
@@ -315,9 +382,36 @@ class PlannerTests(unittest.TestCase):
             ):
                 exit_code = MODULE.main(["--config", str(config_path), "--dry-run"])
 
-        self.assertEqual(exit_code, 0)
+        self.assertEqual(exit_code, 2)
         self.assertIn("DRY-RUN Mgmt-LAN1: WAIT", output.getvalue())
         self.assertIn("invalid Host NIC config", output.getvalue())
+
+    def test_cli_dry_run_distinguishes_wait_and_block_exit_codes(self):
+        noop_state = make_state(
+            members={"bridge100": {"vmenet0", "vlan2"}, "bridge101": {"vmenet1"}}
+        )
+        wait_state = make_state(fdb={"bridge100": [], "bridge101": []})
+        block_state = make_state(
+            members={"bridge100": {"vmenet0", "feth1"}, "bridge101": {"vmenet1"}}
+        )
+        for state, expected_action, expected_code in (
+            (noop_state, "NOOP", 0),
+            (wait_state, "WAIT", 2),
+            (block_state, "BLOCK", 3),
+        ):
+            with self.subTest(expected_action=expected_action):
+                output = io.StringIO()
+                with patch.object(
+                    MODULE, "load_network_config", return_value=[make_config()]
+                ), patch.object(
+                    MODULE, "read_planning_state", return_value=state
+                ), contextlib.redirect_stdout(output):
+                    exit_code = MODULE.main(
+                        ["--config", "ignored.json", "--dry-run"]
+                    )
+
+                self.assertEqual(exit_code, expected_code)
+                self.assertIn(f"DRY-RUN Mgmt-LAN1: {expected_action}", output.getvalue())
 
 
 if __name__ == "__main__":

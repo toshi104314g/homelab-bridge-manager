@@ -27,7 +27,8 @@ class InterfaceSnapshotTests(unittest.TestCase):
         entries = MODULE.parse_fdb_entries(
             "6a:2b:82:7f:3d:a2 Vlan1 vmenet0 644 flags=0<>\n"
             "aa:bb:cc:dd:ee:ff Vlan20 vlan2 static flags=0<STATIC>\n"
-            "aa:bb:cc:dd:ee:02 Vlan1 vmenet1 0 flags=0<>"
+            "aa:bb:cc:dd:ee:02 Vlan1 vmenet1 0 flags=0<>\n"
+            "aa:bb:cc:dd:ee:03 Vlan1 vmenet2 300 flags=0<STATIC>"
         )
 
         self.assertEqual(
@@ -36,8 +37,13 @@ class InterfaceSnapshotTests(unittest.TestCase):
                 MODULE.FdbEntry("6a:2b:82:7f:3d:a2", 1, "vmenet0", 644),
                 MODULE.FdbEntry("aa:bb:cc:dd:ee:ff", 20, "vlan2", 0, True),
                 MODULE.FdbEntry("aa:bb:cc:dd:ee:02", 1, "vmenet1", 0, False),
+                MODULE.FdbEntry("aa:bb:cc:dd:ee:03", 1, "vmenet2", 300, True),
             ],
         )
+        self.assertTrue(MODULE.is_live_fdb_entry(entries[0]))
+        self.assertFalse(MODULE.is_live_fdb_entry(entries[1]))
+        self.assertFalse(MODULE.is_live_fdb_entry(entries[2]))
+        self.assertFalse(MODULE.is_live_fdb_entry(entries[3]))
 
     def test_parses_bridge_members_and_vlan_parent(self):
         snapshot = MODULE.parse_interface_snapshot(SAMPLE_IFCONFIG)

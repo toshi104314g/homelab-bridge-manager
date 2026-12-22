@@ -53,15 +53,21 @@ def make_state(
 
 class ExecutorTests(unittest.TestCase):
     def apply_with(self, states, indices=None, command_result=None, command_error=None):
-        indices = indices or [VALID_INDICES, VALID_INDICES]
+        indices = list(indices or [])
+        if not indices:
+            indices = [VALID_INDICES] * len(states)
+        elif len(indices) < len(states):
+            indices.extend([indices[-1]] * (len(states) - len(indices)))
         command_result = command_result or subprocess.CompletedProcess(
             args=[], returncode=0, stdout="", stderr=""
         )
+        state_reads = [
+            (*state, indices[index])
+            for index, state in enumerate(states)
+        ]
         with tempfile.TemporaryDirectory() as temp_dir:
             with patch.object(
-                MODULE, "read_planning_state", side_effect=states
-            ), patch.object(
-                MODULE, "get_interface_indices", side_effect=indices
+                MODULE, "read_consistent_planning_state", side_effect=state_reads
             ), patch.object(
                 MODULE,
                 "run_ifconfig_addm",
@@ -72,6 +78,34 @@ class ExecutorTests(unittest.TestCase):
                     [CONFIG], [Path(temp_dir)], Path(temp_dir) / "manager.lock"
                 )
         return results[CONFIG.name], run_addm
+
+    def test_snapshot_capture_detects_interface_index_change(self):
+        state = make_state()
+        changed_indices = dict(VALID_INDICES, bridge100=101)
+        with patch.object(
+            MODULE, "get_interface_indices", side_effect=[VALID_INDICES, changed_indices]
+        ), patch.object(MODULE, "read_planning_state", return_value=state):
+            networks, snapshot, discovery, _ = MODULE.read_consistent_planning_state(
+                [Path(".")], [CONFIG]
+            )
+
+        result = MODULE.plan_network(CONFIG, networks, discovery, snapshot)
+        self.assertEqual(result.action, "WAIT")
+        self.assertIn("changed while taking snapshot", result.reason)
+
+    def test_snapshot_capture_detects_new_vmenet(self):
+        state = make_state()
+        after_indices = dict(VALID_INDICES, vmenet2=52)
+        with patch.object(
+            MODULE, "get_interface_indices", side_effect=[VALID_INDICES, after_indices]
+        ), patch.object(MODULE, "read_planning_state", return_value=state):
+            networks, snapshot, discovery, _ = MODULE.read_consistent_planning_state(
+                [Path(".")], [CONFIG]
+            )
+
+        result = MODULE.plan_network(CONFIG, networks, discovery, snapshot)
+        self.assertEqual(result.action, "WAIT")
+        self.assertIn("vmenet2", result.reason)
 
     def test_apply_option_absent_remains_read_only(self):
         networks, snapshot, discovery = make_state()
@@ -98,7 +132,7 @@ class ExecutorTests(unittest.TestCase):
         ) as apply, contextlib.redirect_stderr(output):
             result = MODULE.main(["--config", "ignored.json", "--apply"])
 
-        self.assertEqual(result, 2)
+        self.assertEqual(result, 4)
         self.assertIn("requires root", output.getvalue())
         apply.assert_not_called()
 
@@ -109,7 +143,7 @@ class ExecutorTests(unittest.TestCase):
         ) as apply, contextlib.redirect_stderr(output):
             result = MODULE.main(["--config", "ignored.json", "--apply"])
 
-        self.assertEqual(result, 2)
+        self.assertEqual(result, 4)
         self.assertIn("root-owned", output.getvalue())
         apply.assert_not_called()
 
@@ -190,6 +224,8 @@ class ExecutorTests(unittest.TestCase):
     def test_bridge_member_change_aborts(self):
         changed_state = make_state(
             members={"vmenet0", "vmenet2"},
+            fdb_entries=[MODULE.FdbEntry(MAC_A, 1, "vmenet0", 300),
+                         MODULE.FdbEntry(MAC_A, 1, "vmenet2", 300)],
             interfaces={"en7", "vlan2", "bridge100", "vmenet0", "vmenet2"},
         )
         changed_indices = dict(VALID_INDICES, vmenet2=52)
@@ -291,6 +327,77 @@ class ExecutorTests(unittest.TestCase):
         self.assertIn("post-execution verification failed", result.reason)
         run_addm.assert_called_once_with("bridge100", "vlan2")
 
+    def test_unverified_result_aborts_later_network_changes(self):
+        second_config = MODULE.NetworkConfig(
+            "Mgmt-LAN2",
+            "87654321-4321-4321-4321-CBA987654321",
+            "vlan3",
+            "en7",
+            30,
+        )
+        states = [make_state(), make_state(), make_state()]
+        state_reads = [(*state, VALID_INDICES) for state in states]
+        with tempfile.TemporaryDirectory() as temp_dir:
+            with patch.object(
+                MODULE, "read_consistent_planning_state", side_effect=state_reads
+            ) as read_state, patch.object(
+                MODULE, "run_ifconfig_addm", return_value=subprocess.CompletedProcess(
+                    args=[], returncode=0, stdout="", stderr=""
+                )
+            ) as run_addm:
+                results = MODULE.apply_networks(
+                    [CONFIG, second_config],
+                    [],
+                    Path(temp_dir) / "manager.lock",
+                )
+
+        self.assertEqual(results[CONFIG.name].status, "UNVERIFIED")
+        self.assertEqual(results[second_config.name].status, "ABORTED")
+        self.assertIn("previous network", results[second_config.name].reason)
+        self.assertEqual(read_state.call_count, 3)
+        run_addm.assert_called_once_with("bridge100", "vlan2")
+
+    def test_post_execution_ifindex_change_is_unverified(self):
+        for interface_name, changed_index in (
+            ("bridge100", 101),
+            ("vlan2", 21),
+            ("en7", 8),
+            ("vmenet0", 51),
+        ):
+            with self.subTest(interface_name=interface_name):
+                changed = dict(VALID_INDICES, **{interface_name: changed_index})
+                result, run_addm = self.apply_with(
+                    [
+                        make_state(),
+                        make_state(),
+                        make_state(members={"vmenet0", "vlan2"}),
+                    ],
+                    indices=[VALID_INDICES, VALID_INDICES, changed],
+                )
+
+                self.assertEqual(result.status, "UNVERIFIED")
+                run_addm.assert_called_once_with("bridge100", "vlan2")
+
+    def test_post_execution_other_bridge_change_is_unverified(self):
+        post_state = make_state(members={"vmenet0", "vlan2"})
+        post_networks, post_snapshot, _ = post_state
+        post_snapshot.interfaces.update({"bridge101", "vmenet1"})
+        post_snapshot.bridge_members["bridge101"] = {"vmenet1"}
+        post_snapshot.fdb_entries["bridge101"] = []
+        post_state = (
+            post_networks,
+            post_snapshot,
+            MODULE.resolve_discovery(post_networks, post_snapshot),
+        )
+        post_indices = dict(VALID_INDICES, bridge101=101, vmenet1=51)
+        result, run_addm = self.apply_with(
+            [make_state(), make_state(), post_state],
+            indices=[VALID_INDICES, VALID_INDICES, post_indices],
+        )
+
+        self.assertEqual(result.status, "UNVERIFIED")
+        run_addm.assert_called_once_with("bridge100", "vlan2")
+
     def test_addm_invokes_only_the_allowlisted_command(self):
         completed = subprocess.CompletedProcess(
             args=[], returncode=0, stdout="", stderr=""
@@ -313,6 +420,31 @@ class ExecutorTests(unittest.TestCase):
                 MODULE.main(["--config", "ignored.json", "--apply", "--dry-run"])
 
         self.assertEqual(error.exception.code, 2)
+
+    def test_apply_logs_planner_action_and_returns_distinct_exit_codes(self):
+        for action, expected_code in (("NOOP", 0), ("WAIT", 2), ("BLOCK", 3)):
+            with self.subTest(action=action):
+                output = io.StringIO()
+                result = {
+                    CONFIG.name: MODULE.ExecutionResult(
+                        "SKIPPED", "planner reason", "bridge100", action
+                    )
+                }
+                with patch.object(
+                    MODULE.os, "geteuid", return_value=0
+                ), patch.object(
+                    MODULE, "validate_apply_paths"
+                ), patch.object(
+                    MODULE, "load_network_config", return_value=[CONFIG]
+                ), patch.object(
+                    MODULE, "apply_networks", return_value=result
+                ), contextlib.redirect_stdout(output):
+                    exit_code = MODULE.main(
+                        ["--config", "ignored.json", "--apply"]
+                    )
+
+                self.assertEqual(exit_code, expected_code)
+                self.assertIn(f"SKIPPED [{action}]", output.getvalue())
 
 
 if __name__ == "__main__":

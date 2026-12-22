@@ -33,7 +33,7 @@ INTERFACE_HEADER_PATTERN = re.compile(r"^([^:\s]+): flags=")
 FDB_ENTRY_PATTERN = re.compile(
     r"^\s*(?P<mac>(?:[0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2})"
     r"\s+Vlan(?P<vlan>\d+)\s+(?P<port>\S+)\s+"
-    r"(?P<expires>\d+|static)(?:\s+flags=.*)?\s*$",
+    r"(?P<expires>\d+|static)(?P<flags>\s+flags=.*)?\s*$",
     re.IGNORECASE,
 )
 VLAN_INFO_PATTERN = re.compile(
@@ -71,6 +71,9 @@ class DiscoveryResult:
     matches: Dict[str, List[str]]
     errors: List[str] = field(default_factory=list)
     invalid_fdb_ports: Dict[str, List[str]] = field(default_factory=dict)
+    invalid_bridge_ports: Dict[str, List[str]] = field(default_factory=dict)
+    vmenet_owners: Dict[str, Dict[str, Set[str]]] = field(default_factory=dict)
+    unverified_vmenet_ports: Dict[str, List[str]] = field(default_factory=dict)
 
     @property
     def complete(self):
@@ -96,6 +99,7 @@ class PlanResult:
 @dataclass(frozen=True)
 class ExecutionFingerprint:
     host_net_uuid: str
+    guest_macs: tuple
     bridge: str
     bridge_ifindex: int
     interface: str
@@ -103,7 +107,8 @@ class ExecutionFingerprint:
     parent: str
     parent_ifindex: int
     vlan_id: int
-    bridge_members: tuple
+    bridge_memberships: tuple
+    system_ifindices: tuple
     fdb_entries: tuple
 
 
@@ -112,6 +117,7 @@ class ExecutionResult:
     status: str
     reason: str
     bridge: Optional[str] = None
+    plan_action: Optional[str] = None
 
 
 class LockUnavailable(Exception):
@@ -213,17 +219,25 @@ def parse_fdb_entries(output):
         if not match:
             continue
         expires = match.group("expires")
-        is_static = expires.lower() == "static"
+        flags = match.group("flags") or ""
+        is_static = expires.lower() == "static" or bool(
+            re.search(r"\bSTATIC\b", flags, re.IGNORECASE)
+        )
+        expiry_seconds = 0 if expires.lower() == "static" else int(expires)
         entries.append(
             FdbEntry(
                 mac=match.group("mac").lower(),
                 vlan=int(match.group("vlan")),
                 port=match.group("port"),
-                expires=0 if is_static else int(expires),
+                expires=expiry_seconds,
                 is_static=is_static,
             )
         )
     return entries
+
+
+def is_live_fdb_entry(entry):
+    return not entry.is_static and entry.expires > 0
 
 
 def parse_bridge_fdb(output):
@@ -344,21 +358,42 @@ def discover_bridges(networks, bridges):
 def resolve_discovery(networks, snapshot):
     matches = {host_net_uuid: set() for host_net_uuid in networks}
     invalid_fdb_ports = {}
+    invalid_bridge_ports = {}
+    vmenet_owners = {bridge: {} for bridge in snapshot.bridge_members}
 
     for bridge, entries in snapshot.fdb_entries.items():
         members = snapshot.bridge_members.get(bridge, set())
         for entry in entries:
+            if entry.port not in members:
+                invalid_bridge_ports.setdefault(bridge, []).append(entry.port)
+                for host_net_uuid, macs in networks.items():
+                    if entry.mac in macs:
+                        invalid_fdb_ports.setdefault(host_net_uuid, []).append(
+                            f"{bridge}/{entry.port}"
+                        )
+                continue
+            if not is_live_fdb_entry(entry):
+                continue
             for host_net_uuid, macs in networks.items():
                 if entry.mac not in macs:
-                    continue
-                if entry.port not in members:
-                    invalid_fdb_ports.setdefault(host_net_uuid, []).append(
-                        f"{bridge}/{entry.port}"
-                    )
                     continue
                 if not VMNET_PATTERN.fullmatch(entry.port):
                     continue
                 matches[host_net_uuid].add(bridge)
+                vmenet_owners.setdefault(bridge, {}).setdefault(
+                    entry.port, set()
+                ).add(host_net_uuid)
+
+    unverified_vmenet_ports = {}
+    for bridge, members in snapshot.bridge_members.items():
+        unverified = sorted(
+            member
+            for member in members
+            if VMNET_PATTERN.fullmatch(member)
+            and not vmenet_owners.get(bridge, {}).get(member)
+        )
+        if unverified:
+            unverified_vmenet_ports[bridge] = unverified
 
     return DiscoveryResult(
         matches={
@@ -367,6 +402,9 @@ def resolve_discovery(networks, snapshot):
         },
         errors=list(snapshot.errors),
         invalid_fdb_ports=invalid_fdb_ports,
+        invalid_bridge_ports=invalid_bridge_ports,
+        vmenet_owners=vmenet_owners,
+        unverified_vmenet_ports=unverified_vmenet_ports,
     )
 
 
@@ -546,6 +584,15 @@ def plan_network(config, networks, discovery, snapshot):
             bridge=bridge,
         )
 
+    invalid_bridge_ports = discovery.invalid_bridge_ports.get(bridge, [])
+    if invalid_bridge_ports:
+        return PlanResult(
+            "BLOCK",
+            f"{bridge} FDB ports are not bridge members: "
+            + ", ".join(sorted(set(invalid_bridge_ports))),
+            bridge=bridge,
+        )
+
     members = snapshot.bridge_members.get(bridge)
     if members is None:
         return PlanResult(
@@ -553,6 +600,27 @@ def plan_network(config, networks, discovery, snapshot):
             f"{bridge} is not present in the interface snapshot",
             bridge=bridge,
         )
+
+    port_owners = discovery.vmenet_owners.get(bridge, {})
+    all_port_owners = set().union(*port_owners.values()) if port_owners else set()
+    competing_owners = all_port_owners - {config.host_net_uuid}
+    if competing_owners:
+        return PlanResult(
+            "BLOCK",
+            f"{bridge} has vmenet ports associated with competing HostNetUuid values: "
+            + ", ".join(sorted(competing_owners)),
+            bridge=bridge,
+        )
+
+    unverified_ports = discovery.unverified_vmenet_ports.get(bridge, [])
+    if unverified_ports:
+        return PlanResult(
+            "WAIT",
+            f"{bridge} has vmenet ports with unverified HostNetUuid membership: "
+            + ", ".join(sorted(unverified_ports)),
+            bridge=bridge,
+        )
+
     unexpected_members = {
         member
         for member in members
@@ -593,7 +661,30 @@ def format_plan(config, result):
 
 def format_execution(config, result):
     bridge = f" ({result.bridge})" if result.bridge else ""
-    return f"APPLY {config.name}: {result.status}{bridge} - {result.reason}"
+    action = f" [{result.plan_action}]" if result.plan_action else ""
+    return f"APPLY {config.name}: {result.status}{action}{bridge} - {result.reason}"
+
+
+def apply_exit_code(results):
+    if any(
+        result.status in {"ABORTED", "FAILED", "UNVERIFIED"}
+        for result in results.values()
+    ):
+        return 1
+    if any(result.plan_action == "BLOCK" for result in results.values()):
+        return 3
+    if any(result.plan_action == "WAIT" for result in results.values()):
+        return 2
+    return 0
+
+
+def planner_exit_code(results):
+    actions = [result.action for result in results]
+    if "BLOCK" in actions:
+        return 3
+    if "WAIT" in actions:
+        return 2
+    return 0
 
 
 def read_planning_state(vm_directories):
@@ -618,6 +709,59 @@ def get_interface_indices():
     return {name: index for index, name in socket.if_nameindex()}
 
 
+def relevant_interface_names(configs, snapshot, interface_indices):
+    names = set(snapshot.bridge_members)
+    names.update(snapshot.vlans)
+    names.update(config.interface for config in configs)
+    names.update(config.parent for config in configs)
+    for members in snapshot.bridge_members.values():
+        names.update(members)
+    for vlan_info in snapshot.vlans.values():
+        names.add(vlan_info.parent)
+    names.update(
+        name
+        for name in interface_indices
+        if BRIDGE_PATTERN.fullmatch(name)
+        or VLAN_INTERFACE_PATTERN.fullmatch(name)
+        or VMNET_PATTERN.fullmatch(name)
+    )
+    return names
+
+
+def read_consistent_planning_state(vm_directories, configs):
+    try:
+        before_indices = get_interface_indices()
+    except OSError as error:
+        reason = f"could not read interface indices before snapshot: {error}"
+        snapshot = InterfaceSnapshot(errors=[reason])
+        return {}, snapshot, DiscoveryResult(matches={}, errors=[reason]), {}
+
+    networks, snapshot, discovery = read_planning_state(vm_directories)
+    try:
+        after_indices = get_interface_indices()
+    except OSError as error:
+        reason = f"could not read interface indices after snapshot: {error}"
+        snapshot.errors.append(reason)
+        discovery.errors.append(reason)
+        return networks, snapshot, discovery, before_indices
+
+    relevant = relevant_interface_names(configs, snapshot, before_indices)
+    relevant.update(relevant_interface_names(configs, snapshot, after_indices))
+    changed = sorted(
+        name
+        for name in relevant
+        if before_indices.get(name) != after_indices.get(name)
+    )
+    if changed:
+        reason = (
+            "network interface identity changed while taking snapshot: "
+            + ", ".join(changed)
+        )
+        snapshot.errors.append(reason)
+        discovery.errors.append(reason)
+    return networks, snapshot, discovery, after_indices
+
+
 def validate_root_controlled_file(path, description):
     absolute_path = Path(os.path.abspath(os.fspath(path)))
     if not absolute_path.is_file():
@@ -639,13 +783,30 @@ def validate_apply_paths(config_path):
     validate_root_controlled_file(config_path, "configuration")
 
 
-def execution_fingerprint(config, bridge, networks, snapshot, interface_indices):
+def execution_fingerprint(
+    config, bridge, networks, snapshot, interface_indices, configs
+):
     macs = networks.get(config.host_net_uuid)
     members = snapshot.bridge_members.get(bridge)
     if not macs or members is None:
         raise ValueError("the candidate bridge or its HostNetUuid MACs are unavailable")
 
-    required_interfaces = members | {bridge, config.interface, config.parent}
+    system_interfaces = relevant_interface_names(configs, snapshot, interface_indices)
+    captured_interfaces = set(snapshot.bridge_members)
+    captured_interfaces.update(
+        member
+        for bridge_members in snapshot.bridge_members.values()
+        for member in bridge_members
+    )
+    captured_interfaces.update(snapshot.vlans)
+    captured_interfaces.update(
+        vlan_info.parent for vlan_info in snapshot.vlans.values()
+    )
+    required_interfaces = captured_interfaces | members | {
+        bridge,
+        config.interface,
+        config.parent,
+    }
     missing_indices = sorted(required_interfaces - interface_indices.keys())
     if missing_indices:
         raise ValueError(
@@ -659,13 +820,29 @@ def execution_fingerprint(config, bridge, networks, snapshot, interface_indices)
             if entry.mac in macs
             and entry.port in members
             and VMNET_PATTERN.fullmatch(entry.port)
+            and is_live_fdb_entry(entry)
         )
     )
     if not fdb_entries:
         raise ValueError("the matching FDB entries are unavailable")
 
+    bridge_memberships = tuple(
+        sorted(
+            (
+                bridge_name,
+                tuple(
+                    sorted(
+                        (member, interface_indices[member])
+                        for member in bridge_members
+                    )
+                ),
+            )
+            for bridge_name, bridge_members in snapshot.bridge_members.items()
+        )
+    )
     return ExecutionFingerprint(
         host_net_uuid=config.host_net_uuid,
+        guest_macs=tuple(sorted(mac.lower() for mac in macs)),
         bridge=bridge,
         bridge_ifindex=interface_indices[bridge],
         interface=config.interface,
@@ -673,11 +850,48 @@ def execution_fingerprint(config, bridge, networks, snapshot, interface_indices)
         parent=config.parent,
         parent_ifindex=interface_indices[config.parent],
         vlan_id=config.vlan_id,
-        bridge_members=tuple(
-            sorted((member, interface_indices[member]) for member in members)
+        bridge_memberships=bridge_memberships,
+        system_ifindices=tuple(
+            sorted(
+                (name, interface_indices[name])
+                for name in system_interfaces
+                if name in interface_indices
+            )
         ),
         fdb_entries=fdb_entries,
     )
+
+
+def verify_post_execution_fingerprint(before, after, config):
+    unchanged_fields = (
+        "host_net_uuid",
+        "guest_macs",
+        "bridge",
+        "bridge_ifindex",
+        "interface",
+        "interface_ifindex",
+        "parent",
+        "parent_ifindex",
+        "vlan_id",
+        "system_ifindices",
+        "fdb_entries",
+    )
+    if any(
+        getattr(before, field_name) != getattr(after, field_name)
+        for field_name in unchanged_fields
+    ):
+        return False
+
+    expected_memberships = {
+        bridge: set(members) for bridge, members in before.bridge_memberships
+    }
+    expected_memberships[before.bridge].add(
+        (config.interface, before.interface_ifindex)
+    )
+    actual_memberships = {
+        bridge: set(members) for bridge, members in after.bridge_memberships
+    }
+    return actual_memberships == expected_memberships
 
 
 @contextlib.contextmanager
@@ -708,16 +922,29 @@ def run_ifconfig_addm(bridge, interface):
     )
 
 
+def mark_following_networks_aborted(configs, start_index, results):
+    for config in configs[start_index:]:
+        results[config.name] = ExecutionResult(
+            "ABORTED",
+            "stopped after a previous network returned UNVERIFIED",
+        )
+
+
 def apply_networks(configs, vm_directories, lock_path=DEFAULT_APPLY_LOCK):
     results = {}
     try:
         with exclusive_apply_lock(lock_path):
-            networks, snapshot, discovery = read_planning_state(vm_directories)
-            for config in configs:
+            networks, snapshot, discovery, interface_indices = (
+                read_consistent_planning_state(vm_directories, configs)
+            )
+            for config_index, config in enumerate(configs):
                 initial_plan = plan_network(config, networks, discovery, snapshot)
                 if initial_plan.action != "ADD":
                     results[config.name] = ExecutionResult(
-                        "SKIPPED", initial_plan.reason, initial_plan.bridge
+                        "SKIPPED",
+                        initial_plan.reason,
+                        initial_plan.bridge,
+                        initial_plan.action,
                     )
                     continue
 
@@ -728,10 +955,16 @@ def apply_networks(configs, vm_directories, lock_path=DEFAULT_APPLY_LOCK):
                         bridge,
                         networks,
                         snapshot,
-                        get_interface_indices(),
+                        interface_indices,
+                        configs,
                     )
-                    current_networks, current_snapshot, current_discovery = (
-                        read_planning_state(vm_directories)
+                    (
+                        current_networks,
+                        current_snapshot,
+                        current_discovery,
+                        current_interface_indices,
+                    ) = (
+                        read_consistent_planning_state(vm_directories, configs)
                     )
                     current_plan = plan_network(
                         config,
@@ -745,6 +978,7 @@ def apply_networks(configs, vm_directories, lock_path=DEFAULT_APPLY_LOCK):
                             "planner result changed before execution: "
                             f"{current_plan.action} ({current_plan.reason})",
                             current_plan.bridge,
+                            "ADD",
                         )
                         continue
 
@@ -753,18 +987,23 @@ def apply_networks(configs, vm_directories, lock_path=DEFAULT_APPLY_LOCK):
                         bridge,
                         current_networks,
                         current_snapshot,
-                        get_interface_indices(),
+                        current_interface_indices,
+                        configs,
                     )
                     if current_fingerprint != initial_fingerprint:
                         results[config.name] = ExecutionResult(
                             "ABORTED",
                             "interface or FDB identity changed before execution",
                             bridge,
+                            "ADD",
                         )
                         continue
                 except (OSError, ValueError) as error:
                     results[config.name] = ExecutionResult(
-                        "ABORTED", f"could not revalidate before execution: {error}", bridge
+                        "ABORTED",
+                        f"could not revalidate before execution: {error}",
+                        bridge,
+                        "ADD",
                     )
                     continue
 
@@ -775,11 +1014,18 @@ def apply_networks(configs, vm_directories, lock_path=DEFAULT_APPLY_LOCK):
                         "UNVERIFIED",
                         f"ifconfig addm exceeded {APPLY_TIMEOUT_SECONDS} seconds",
                         bridge,
+                        "ADD",
                     )
-                    continue
+                    mark_following_networks_aborted(
+                        configs, config_index + 1, results
+                    )
+                    break
                 except OSError as error:
                     results[config.name] = ExecutionResult(
-                        "FAILED", f"could not execute ifconfig addm: {error}", bridge
+                        "FAILED",
+                        f"could not execute ifconfig addm: {error}",
+                        bridge,
+                        "ADD",
                     )
                     continue
 
@@ -788,11 +1034,18 @@ def apply_networks(configs, vm_directories, lock_path=DEFAULT_APPLY_LOCK):
                     reason = f"ifconfig addm exited with status {command_result.returncode}"
                     if detail:
                         reason += f": {detail}"
-                    results[config.name] = ExecutionResult("FAILED", reason, bridge)
+                    results[config.name] = ExecutionResult(
+                        "FAILED", reason, bridge, "ADD"
+                    )
                     continue
 
-                verified_networks, verified_snapshot, verified_discovery = (
-                    read_planning_state(vm_directories)
+                (
+                    verified_networks,
+                    verified_snapshot,
+                    verified_discovery,
+                    verified_interface_indices,
+                ) = (
+                    read_consistent_planning_state(vm_directories, configs)
                 )
                 verified_plan = plan_network(
                     config,
@@ -806,18 +1059,53 @@ def apply_networks(configs, vm_directories, lock_path=DEFAULT_APPLY_LOCK):
                     and config.interface
                     in verified_snapshot.bridge_members.get(bridge, set())
                 ):
-                    results[config.name] = ExecutionResult(
-                        "APPLIED",
-                        "membership was added and verified by the planner",
-                        bridge,
-                    )
+                    try:
+                        verified_fingerprint = execution_fingerprint(
+                            config,
+                            bridge,
+                            verified_networks,
+                            verified_snapshot,
+                            verified_interface_indices,
+                            configs,
+                        )
+                    except (OSError, ValueError) as error:
+                        results[config.name] = ExecutionResult(
+                            "UNVERIFIED",
+                            f"could not verify post-execution identity: {error}",
+                            bridge,
+                            "ADD",
+                        )
+                    else:
+                        if verify_post_execution_fingerprint(
+                            initial_fingerprint, verified_fingerprint, config
+                        ):
+                            results[config.name] = ExecutionResult(
+                                "APPLIED",
+                                "membership was added and verified by the planner",
+                                bridge,
+                                "ADD",
+                            )
+                        else:
+                            results[config.name] = ExecutionResult(
+                                "UNVERIFIED",
+                                "interface identity or membership changed beyond "
+                                "the requested VLAN addition",
+                                bridge,
+                                "ADD",
+                            )
                 else:
                     results[config.name] = ExecutionResult(
                         "UNVERIFIED",
                         "post-execution verification failed: "
                         f"{verified_plan.action} ({verified_plan.reason})",
                         bridge,
+                        "ADD",
                     )
+                if results[config.name].status == "UNVERIFIED":
+                    mark_following_networks_aborted(
+                        configs, config_index + 1, results
+                    )
+                    break
     except (LockUnavailable, OSError) as error:
         for config in configs:
             results[config.name] = ExecutionResult("ABORTED", str(error))
@@ -859,12 +1147,12 @@ def main(argv=None):
     if args.apply:
         if os.geteuid() != 0:
             print("APPLY: --apply requires root privileges", file=sys.stderr)
-            return 2
+            return 4
         try:
             validate_apply_paths(args.config)
         except (OSError, ValueError) as error:
             print(f"APPLY: {error}", file=sys.stderr)
-            return 2
+            return 4
 
     if args.config is not None:
         try:
@@ -877,17 +1165,16 @@ def main(argv=None):
             for config in configs:
                 result = results[config.name]
                 print(format_execution(config, result))
-            return int(
-                any(
-                    result.status in {"ABORTED", "FAILED", "UNVERIFIED"}
-                    for result in results.values()
-                )
-            )
+            return apply_exit_code(results)
 
         networks, snapshot, discovery = read_planning_state(vm_directories)
-        for config in configs:
-            print(format_plan(config, plan_network(config, networks, discovery, snapshot)))
-        return 0
+        results = [
+            plan_network(config, networks, discovery, snapshot)
+            for config in configs
+        ]
+        for config, result in zip(configs, results):
+            print(format_plan(config, result))
+        return planner_exit_code(results)
 
     try:
         networks = get_vm_networks(vm_directories)
