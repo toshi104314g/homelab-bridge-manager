@@ -1,10 +1,15 @@
 #!/usr/bin/env python3
-"""Discover UTM Host Only bridges and safely plan physical VLAN attachment."""
+"""Discover UTM Host Only bridges and optionally apply safe VLAN attachments."""
 
 import argparse
+import contextlib
+import fcntl
 import json
+import os
 import plistlib
 import re
+import socket
+import stat
 import subprocess
 import sys
 import uuid as uuid_module
@@ -16,7 +21,9 @@ from typing import Dict, List, Optional, Set
 DEFAULT_UTM_DOCUMENTS = (
     Path.home() / "Library/Containers/com.utmapp.UTM/Data/Documents"
 )
+DEFAULT_APPLY_LOCK = Path("/var/run/homelab-bridge-manager.lock")
 IFCONFIG_TIMEOUT_SECONDS = 10
+APPLY_TIMEOUT_SECONDS = 5
 BRIDGE_PATTERN = re.compile(r"bridge\d+")
 VLAN_INTERFACE_PATTERN = re.compile(r"vlan\d+")
 VMNET_PATTERN = re.compile(r"vmenet\d+")
@@ -84,6 +91,31 @@ class PlanResult:
     action: str
     reason: str
     bridge: Optional[str] = None
+
+
+@dataclass(frozen=True)
+class ExecutionFingerprint:
+    host_net_uuid: str
+    bridge: str
+    bridge_ifindex: int
+    interface: str
+    interface_ifindex: int
+    parent: str
+    parent_ifindex: int
+    vlan_id: int
+    bridge_members: tuple
+    fdb_entries: tuple
+
+
+@dataclass(frozen=True)
+class ExecutionResult:
+    status: str
+    reason: str
+    bridge: Optional[str] = None
+
+
+class LockUnavailable(Exception):
+    pass
 
 
 def ifconfig(*args):
@@ -559,13 +591,252 @@ def format_plan(config, result):
     return f"DRY-RUN {config.name}: {result.action}{bridge} - {result.reason}"
 
 
+def format_execution(config, result):
+    bridge = f" ({result.bridge})" if result.bridge else ""
+    return f"APPLY {config.name}: {result.status}{bridge} - {result.reason}"
+
+
+def read_planning_state(vm_directories):
+    try:
+        networks = get_vm_networks(vm_directories, strict=True)
+        snapshot = get_interface_snapshot()
+        discovery = resolve_discovery(networks, snapshot)
+    except (
+        OSError,
+        plistlib.InvalidFileException,
+        subprocess.CalledProcessError,
+        subprocess.TimeoutExpired,
+        ValueError,
+    ) as error:
+        snapshot = InterfaceSnapshot(errors=[str(error)])
+        discovery = DiscoveryResult(matches={}, errors=[str(error)])
+        networks = {}
+    return networks, snapshot, discovery
+
+
+def get_interface_indices():
+    return {name: index for index, name in socket.if_nameindex()}
+
+
+def validate_root_controlled_file(path, description):
+    absolute_path = Path(os.path.abspath(os.fspath(path)))
+    if not absolute_path.is_file():
+        raise ValueError(f"{description} must be a regular file: {absolute_path}")
+
+    for candidate in (absolute_path, *absolute_path.parents):
+        metadata = candidate.lstat()
+        if stat.S_ISLNK(metadata.st_mode):
+            raise PermissionError(f"{description} path must not contain symlinks: {candidate}")
+        if metadata.st_uid != 0 or metadata.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
+            raise PermissionError(
+                f"{description} path must be root-owned and not group/world-writable: "
+                f"{candidate}"
+            )
+
+
+def validate_apply_paths(config_path):
+    validate_root_controlled_file(Path(__file__), "manager script")
+    validate_root_controlled_file(config_path, "configuration")
+
+
+def execution_fingerprint(config, bridge, networks, snapshot, interface_indices):
+    macs = networks.get(config.host_net_uuid)
+    members = snapshot.bridge_members.get(bridge)
+    if not macs or members is None:
+        raise ValueError("the candidate bridge or its HostNetUuid MACs are unavailable")
+
+    required_interfaces = members | {bridge, config.interface, config.parent}
+    missing_indices = sorted(required_interfaces - interface_indices.keys())
+    if missing_indices:
+        raise ValueError(
+            "interface indices are unavailable for: " + ", ".join(missing_indices)
+        )
+
+    fdb_entries = tuple(
+        sorted(
+            (entry.mac, entry.port)
+            for entry in snapshot.fdb_entries.get(bridge, [])
+            if entry.mac in macs
+            and entry.port in members
+            and VMNET_PATTERN.fullmatch(entry.port)
+        )
+    )
+    if not fdb_entries:
+        raise ValueError("the matching FDB entries are unavailable")
+
+    return ExecutionFingerprint(
+        host_net_uuid=config.host_net_uuid,
+        bridge=bridge,
+        bridge_ifindex=interface_indices[bridge],
+        interface=config.interface,
+        interface_ifindex=interface_indices[config.interface],
+        parent=config.parent,
+        parent_ifindex=interface_indices[config.parent],
+        vlan_id=config.vlan_id,
+        bridge_members=tuple(
+            sorted((member, interface_indices[member]) for member in members)
+        ),
+        fdb_entries=fdb_entries,
+    )
+
+
+@contextlib.contextmanager
+def exclusive_apply_lock(lock_path=DEFAULT_APPLY_LOCK):
+    descriptor = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+    locked = False
+    try:
+        os.fchmod(descriptor, 0o600)
+        try:
+            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            locked = True
+        except OSError as error:
+            raise LockUnavailable(f"could not acquire apply lock: {error}") from error
+        yield
+    finally:
+        if locked:
+            fcntl.flock(descriptor, fcntl.LOCK_UN)
+        os.close(descriptor)
+
+
+def run_ifconfig_addm(bridge, interface):
+    return subprocess.run(
+        ["/sbin/ifconfig", bridge, "addm", interface],
+        capture_output=True,
+        text=True,
+        timeout=APPLY_TIMEOUT_SECONDS,
+        check=False,
+    )
+
+
+def apply_networks(configs, vm_directories, lock_path=DEFAULT_APPLY_LOCK):
+    results = {}
+    try:
+        with exclusive_apply_lock(lock_path):
+            networks, snapshot, discovery = read_planning_state(vm_directories)
+            for config in configs:
+                initial_plan = plan_network(config, networks, discovery, snapshot)
+                if initial_plan.action != "ADD":
+                    results[config.name] = ExecutionResult(
+                        "SKIPPED", initial_plan.reason, initial_plan.bridge
+                    )
+                    continue
+
+                bridge = initial_plan.bridge
+                try:
+                    initial_fingerprint = execution_fingerprint(
+                        config,
+                        bridge,
+                        networks,
+                        snapshot,
+                        get_interface_indices(),
+                    )
+                    current_networks, current_snapshot, current_discovery = (
+                        read_planning_state(vm_directories)
+                    )
+                    current_plan = plan_network(
+                        config,
+                        current_networks,
+                        current_discovery,
+                        current_snapshot,
+                    )
+                    if current_plan.action != "ADD" or current_plan.bridge != bridge:
+                        results[config.name] = ExecutionResult(
+                            "ABORTED",
+                            "planner result changed before execution: "
+                            f"{current_plan.action} ({current_plan.reason})",
+                            current_plan.bridge,
+                        )
+                        continue
+
+                    current_fingerprint = execution_fingerprint(
+                        config,
+                        bridge,
+                        current_networks,
+                        current_snapshot,
+                        get_interface_indices(),
+                    )
+                    if current_fingerprint != initial_fingerprint:
+                        results[config.name] = ExecutionResult(
+                            "ABORTED",
+                            "interface or FDB identity changed before execution",
+                            bridge,
+                        )
+                        continue
+                except (OSError, ValueError) as error:
+                    results[config.name] = ExecutionResult(
+                        "ABORTED", f"could not revalidate before execution: {error}", bridge
+                    )
+                    continue
+
+                try:
+                    command_result = run_ifconfig_addm(bridge, config.interface)
+                except subprocess.TimeoutExpired:
+                    results[config.name] = ExecutionResult(
+                        "UNVERIFIED",
+                        f"ifconfig addm exceeded {APPLY_TIMEOUT_SECONDS} seconds",
+                        bridge,
+                    )
+                    continue
+                except OSError as error:
+                    results[config.name] = ExecutionResult(
+                        "FAILED", f"could not execute ifconfig addm: {error}", bridge
+                    )
+                    continue
+
+                if command_result.returncode != 0:
+                    detail = command_result.stderr.strip() or command_result.stdout.strip()
+                    reason = f"ifconfig addm exited with status {command_result.returncode}"
+                    if detail:
+                        reason += f": {detail}"
+                    results[config.name] = ExecutionResult("FAILED", reason, bridge)
+                    continue
+
+                verified_networks, verified_snapshot, verified_discovery = (
+                    read_planning_state(vm_directories)
+                )
+                verified_plan = plan_network(
+                    config,
+                    verified_networks,
+                    verified_discovery,
+                    verified_snapshot,
+                )
+                if (
+                    verified_plan.action == "NOOP"
+                    and verified_plan.bridge == bridge
+                    and config.interface
+                    in verified_snapshot.bridge_members.get(bridge, set())
+                ):
+                    results[config.name] = ExecutionResult(
+                        "APPLIED",
+                        "membership was added and verified by the planner",
+                        bridge,
+                    )
+                else:
+                    results[config.name] = ExecutionResult(
+                        "UNVERIFIED",
+                        "post-execution verification failed: "
+                        f"{verified_plan.action} ({verified_plan.reason})",
+                        bridge,
+                    )
+    except (LockUnavailable, OSError) as error:
+        for config in configs:
+            results[config.name] = ExecutionResult("ABORTED", str(error))
+    return results
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", type=Path, help="network planner JSON configuration")
-    parser.add_argument(
+    execution_mode = parser.add_mutually_exclusive_group()
+    execution_mode.add_argument(
         "--dry-run",
         action="store_true",
-        help="print plans only; no network changes are ever executed",
+        help="print plans only; no network changes are executed",
+    )
+    execution_mode.add_argument(
+        "--apply",
+        action="store_true",
+        help="apply safe VLAN additions (requires root)",
     )
     parser.add_argument(
         "--vm-dir",
@@ -578,12 +849,22 @@ def main(argv=None):
         ),
     )
     args = parser.parse_args(argv)
-    if args.config is not None and not args.dry_run:
-        parser.error("--config requires --dry-run")
-    if args.dry_run and args.config is None:
-        parser.error("--dry-run requires --config")
+    if args.config is not None and not (args.dry_run or args.apply):
+        parser.error("--config requires --dry-run or --apply")
+    if (args.dry_run or args.apply) and args.config is None:
+        parser.error("--dry-run and --apply require --config")
 
     vm_directories = args.vm_directories or [DEFAULT_UTM_DOCUMENTS]
+
+    if args.apply:
+        if os.geteuid() != 0:
+            print("APPLY: --apply requires root privileges", file=sys.stderr)
+            return 2
+        try:
+            validate_apply_paths(args.config)
+        except (OSError, ValueError) as error:
+            print(f"APPLY: {error}", file=sys.stderr)
+            return 2
 
     if args.config is not None:
         try:
@@ -591,21 +872,19 @@ def main(argv=None):
         except (OSError, json.JSONDecodeError, ValueError) as error:
             parser.error(str(error))
 
-        try:
-            networks = get_vm_networks(vm_directories, strict=True)
-            snapshot = get_interface_snapshot()
-            discovery = resolve_discovery(networks, snapshot)
-        except (
-            OSError,
-            plistlib.InvalidFileException,
-            subprocess.CalledProcessError,
-            subprocess.TimeoutExpired,
-            ValueError,
-        ) as error:
-            snapshot = InterfaceSnapshot(errors=[str(error)])
-            discovery = DiscoveryResult(matches={}, errors=[str(error)])
-            networks = {}
+        if args.apply:
+            results = apply_networks(configs, vm_directories)
+            for config in configs:
+                result = results[config.name]
+                print(format_execution(config, result))
+            return int(
+                any(
+                    result.status in {"ABORTED", "FAILED", "UNVERIFIED"}
+                    for result in results.values()
+                )
+            )
 
+        networks, snapshot, discovery = read_planning_state(vm_directories)
         for config in configs:
             print(format_plan(config, plan_network(config, networks, discovery, snapshot)))
         return 0
