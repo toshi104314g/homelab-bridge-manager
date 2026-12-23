@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>com.toshi104314g.homelab-bridge-manager</string>
+	<key>UserName</key>
+	<string>root</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>/usr/bin/python3</string>
+		<string>-I</string>
+		<string>/Library/HomelabBridgeManager/homelab-bridge-manager.py</string>
+		<string>--vm-dir</string>
+		<string>/Users/REPLACE_WITH_UTM_USER/Library/Containers/com.utmapp.UTM/Data/Documents</string>
+		<string>--config</string>
+		<string>/Library/HomelabBridgeManager/networks.json</string>
+		<string>--dry-run</string>
+	</array>
+	<key>StartInterval</key>
+	<integer>30</integer>
+	<key>RunAtLoad</key>
+	<true/>
+	<key>KeepAlive</key>
+	<false/>
+	<key>StandardOutPath</key>
+	<string>/Library/Logs/HomelabBridgeManager/stdout.log</string>
+	<key>StandardErrorPath</key>
+	<string>/Library/Logs/HomelabBridgeManager/stderr.log</string>
+</dict>
+</plist>
