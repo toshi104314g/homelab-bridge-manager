@@ -10,9 +10,9 @@
 		<string>-I</string>
 		<string>/Library/HomelabBridgeManager/utm-inventory-collector.py</string>
 		<string>--vm-dir</string>
-		<string>/Users/REPLACE_WITH_UTM_USER/Library/Containers/com.utmapp.UTM/Data/Documents</string>
+		<string>/Users/REPLACE_WITH_UTM_USER/VirtualMachines</string>
 		<string>--output</string>
-		<string>/Users/REPLACE_WITH_UTM_USER/Library/Application Support/HomelabBridgeManager/utm-inventory.json</string>
+		<string>/Library/HomelabBridgeManager/inbox/utm-inventory.json</string>
 	</array>
 	<key>StartInterval</key>
 	<integer>15</integer>

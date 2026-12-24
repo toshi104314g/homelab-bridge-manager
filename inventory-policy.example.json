@@ -1,0 +1,6 @@
+{
+  "schema_version": 1,
+  "collector_uid": "REPLACE_WITH_COLLECTOR_UID",
+  "inventory_path": "/Library/HomelabBridgeManager/inbox/utm-inventory.json",
+  "maximum_age_seconds": 60
+}

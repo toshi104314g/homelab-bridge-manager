@@ -3,6 +3,7 @@
 
 import argparse
 import contextlib
+import datetime
 import fcntl
 import json
 import os
@@ -21,13 +22,25 @@ from typing import Dict, List, Optional, Set
 DEFAULT_UTM_DOCUMENTS = (
     Path.home() / "Library/Containers/com.utmapp.UTM/Data/Documents"
 )
+HOMELAB_MANAGER_DIRECTORY = Path("/Library/HomelabBridgeManager")
+INVENTORY_POLICY_PATH = HOMELAB_MANAGER_DIRECTORY / "inventory-policy.json"
+INVENTORY_DIRECTORY = HOMELAB_MANAGER_DIRECTORY / "inbox"
+INVENTORY_PATH = INVENTORY_DIRECTORY / "utm-inventory.json"
 DEFAULT_APPLY_LOCK = Path("/var/run/homelab-bridge-manager.lock")
 IFCONFIG_TIMEOUT_SECONDS = 10
 APPLY_TIMEOUT_SECONDS = 5
+INVENTORY_MAX_BYTES = 1024 * 1024
+INVENTORY_MAX_AGE_SECONDS = 60
+INVENTORY_MAX_FUTURE_SKEW_SECONDS = 5
+ROOT_UID = 0
+ROOT_GID = 0
 BRIDGE_PATTERN = re.compile(r"bridge\d+")
 VLAN_INTERFACE_PATTERN = re.compile(r"vlan\d+")
 VMNET_PATTERN = re.compile(r"vmenet\d+")
 MAC_PATTERN = re.compile(r"(?:[0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}")
+CANONICAL_UUID_PATTERN = re.compile(
+    r"[0-9A-F]{8}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{12}"
+)
 INTERFACE_NAME_PATTERN = re.compile(r"[A-Za-z0-9_.-]+")
 INTERFACE_HEADER_PATTERN = re.compile(r"^([^:\s]+): flags=")
 FDB_ENTRY_PATTERN = re.compile(
@@ -121,6 +134,25 @@ class ExecutionResult:
 
 
 class LockUnavailable(Exception):
+    pass
+
+
+@dataclass(frozen=True)
+class InventoryPolicy:
+    collector_uid: int
+    inventory_path: Path
+    maximum_age_seconds: int
+
+
+class InventoryWait(Exception):
+    pass
+
+
+class InventoryBlocked(Exception):
+    pass
+
+
+class DuplicateJsonKey(ValueError):
     pass
 
 
@@ -705,6 +737,22 @@ def read_planning_state(vm_directories):
     return networks, snapshot, discovery
 
 
+def read_inventory_planning_state(networks):
+    try:
+        snapshot = get_interface_snapshot()
+        discovery = resolve_discovery(networks, snapshot)
+    except (
+        OSError,
+        subprocess.CalledProcessError,
+        subprocess.TimeoutExpired,
+        ValueError,
+    ) as error:
+        reason = str(error)
+        snapshot = InterfaceSnapshot(errors=[reason])
+        discovery = DiscoveryResult(matches={}, errors=[reason])
+    return networks, snapshot, discovery
+
+
 def get_interface_indices():
     return {name: index for index, name in socket.if_nameindex()}
 
@@ -762,20 +810,400 @@ def read_consistent_planning_state(vm_directories, configs):
     return networks, snapshot, discovery, after_indices
 
 
-def validate_root_controlled_file(path, description):
+def validate_root_controlled_file(
+    path,
+    description,
+    owner_uid=ROOT_UID,
+    expected_mode=None,
+    expected_gid=None,
+):
     absolute_path = Path(os.path.abspath(os.fspath(path)))
     if not absolute_path.is_file():
         raise ValueError(f"{description} must be a regular file: {absolute_path}")
+
+    file_metadata = absolute_path.lstat()
+    if expected_mode is not None and stat.S_IMODE(file_metadata.st_mode) != expected_mode:
+        raise PermissionError(
+            f"{description} must have mode {expected_mode:04o}: {absolute_path}"
+        )
+    if expected_gid is not None and file_metadata.st_gid != expected_gid:
+        raise PermissionError(
+            f"{description} must have group GID {expected_gid}: {absolute_path}"
+        )
 
     for candidate in (absolute_path, *absolute_path.parents):
         metadata = candidate.lstat()
         if stat.S_ISLNK(metadata.st_mode):
             raise PermissionError(f"{description} path must not contain symlinks: {candidate}")
-        if metadata.st_uid != 0 or metadata.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
+        if metadata.st_uid != owner_uid or metadata.st_mode & (
+            stat.S_IWGRP | stat.S_IWOTH
+        ):
+            owner_requirement = (
+                "root-owned" if owner_uid == 0 else f"owned by UID {owner_uid}"
+            )
             raise PermissionError(
-                f"{description} path must be root-owned and not group/world-writable: "
+                f"{description} path must be {owner_requirement} and not "
+                "group/world-writable: "
                 f"{candidate}"
             )
+
+
+def _reject_duplicate_json_keys(pairs):
+    value = {}
+    for key, item in pairs:
+        if key in value:
+            raise DuplicateJsonKey(f"duplicate JSON key: {key}")
+        value[key] = item
+    return value
+
+
+def _reject_json_constant(value):
+    raise ValueError(f"invalid JSON constant: {value}")
+
+
+def _decode_json(raw, description):
+    try:
+        return json.loads(
+            raw.decode("utf-8"),
+            object_pairs_hook=_reject_duplicate_json_keys,
+            parse_constant=_reject_json_constant,
+        )
+    except (
+        UnicodeDecodeError,
+        json.JSONDecodeError,
+        DuplicateJsonKey,
+        RecursionError,
+        ValueError,
+    ) as error:
+        raise InventoryBlocked(f"{description} is not valid JSON: {error}")
+
+
+def _open_readonly_nofollow(directory=False):
+    required = ("O_NOFOLLOW", "O_NONBLOCK")
+    if directory:
+        required += ("O_DIRECTORY",)
+    if any(not hasattr(os, flag) for flag in required):
+        raise InventoryBlocked("platform does not support safe inventory file opening")
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+    if directory:
+        flags |= os.O_DIRECTORY
+    if hasattr(os, "O_CLOEXEC"):
+        flags |= os.O_CLOEXEC
+    return flags
+
+
+def _read_open_file(
+    descriptor,
+    description,
+    expected_uid,
+    expected_mode,
+    max_bytes,
+    expected_gid=None,
+):
+    metadata = os.fstat(descriptor)
+    if not stat.S_ISREG(metadata.st_mode):
+        raise InventoryBlocked(f"{description} must be a regular file")
+    if metadata.st_uid != expected_uid:
+        raise InventoryBlocked(
+            f"{description} owner UID {metadata.st_uid} does not match "
+            f"expected UID {expected_uid}"
+        )
+    if expected_gid is not None and metadata.st_gid != expected_gid:
+        raise InventoryBlocked(
+            f"{description} group GID {metadata.st_gid} does not match "
+            f"expected GID {expected_gid}"
+        )
+    if stat.S_IMODE(metadata.st_mode) != expected_mode:
+        raise InventoryBlocked(
+            f"{description} mode must be {expected_mode:04o}"
+        )
+    if metadata.st_size > max_bytes:
+        raise InventoryBlocked(
+            f"{description} exceeds the {max_bytes}-byte size limit"
+        )
+
+    chunks = []
+    total = 0
+    while total <= max_bytes:
+        chunk = os.read(descriptor, min(65536, max_bytes + 1 - total))
+        if not chunk:
+            break
+        chunks.append(chunk)
+        total += len(chunk)
+    if total > max_bytes:
+        raise InventoryBlocked(
+            f"{description} exceeds the {max_bytes}-byte size limit"
+        )
+    return b"".join(chunks)
+
+
+def load_inventory_policy(policy_path):
+    policy_path = Path(policy_path)
+    if not policy_path.is_absolute() or policy_path != INVENTORY_POLICY_PATH:
+        raise InventoryBlocked(
+            f"inventory policy path must be {INVENTORY_POLICY_PATH}"
+        )
+    try:
+        validate_root_controlled_file(policy_path, "inventory policy")
+        descriptor = os.open(
+            os.fspath(policy_path),
+            _open_readonly_nofollow(),
+        )
+    except InventoryBlocked:
+        raise
+    except (OSError, ValueError) as error:
+        raise InventoryBlocked(f"could not safely open inventory policy: {error}")
+
+    try:
+        raw = _read_open_file(
+            descriptor,
+            "inventory policy",
+            ROOT_UID,
+            0o600,
+            16384,
+            expected_gid=ROOT_GID,
+        )
+    except OSError as error:
+        raise InventoryBlocked(f"could not read inventory policy: {error}")
+    finally:
+        os.close(descriptor)
+
+    data = _decode_json(raw, "inventory policy")
+    expected_keys = {
+        "schema_version",
+        "collector_uid",
+        "inventory_path",
+        "maximum_age_seconds",
+    }
+    if not isinstance(data, dict) or set(data) != expected_keys:
+        raise InventoryBlocked("inventory policy has an invalid shape")
+
+    schema_version = data["schema_version"]
+    collector_uid = data["collector_uid"]
+    maximum_age_seconds = data["maximum_age_seconds"]
+    if (
+        isinstance(schema_version, bool)
+        or not isinstance(schema_version, int)
+        or schema_version != 1
+    ):
+        raise InventoryBlocked("inventory policy schema_version must be 1")
+    if (
+        isinstance(collector_uid, bool)
+        or not isinstance(collector_uid, int)
+        or collector_uid <= 0
+    ):
+        raise InventoryBlocked("inventory policy collector_uid must be a user UID")
+    if (
+        isinstance(maximum_age_seconds, bool)
+        or not isinstance(maximum_age_seconds, int)
+        or not 1 <= maximum_age_seconds <= INVENTORY_MAX_AGE_SECONDS
+    ):
+        raise InventoryBlocked(
+            "inventory policy maximum_age_seconds must be between 1 and "
+            f"{INVENTORY_MAX_AGE_SECONDS}"
+        )
+    if data["inventory_path"] != os.fspath(INVENTORY_PATH):
+        raise InventoryBlocked(
+            f"inventory policy path must be {INVENTORY_PATH}"
+        )
+    return InventoryPolicy(
+        collector_uid=collector_uid,
+        inventory_path=INVENTORY_PATH,
+        maximum_age_seconds=maximum_age_seconds,
+    )
+
+
+def _validate_inventory_directories(collector_uid):
+    try:
+        root_descriptor = os.open(
+            os.fspath(HOMELAB_MANAGER_DIRECTORY),
+            _open_readonly_nofollow(directory=True),
+        )
+    except (InventoryBlocked, OSError) as error:
+        raise InventoryBlocked(
+            f"could not safely open root-managed directory: {error}"
+        )
+
+    inbox_descriptor = None
+    try:
+        root_metadata = os.fstat(root_descriptor)
+        if not stat.S_ISDIR(root_metadata.st_mode):
+            raise InventoryBlocked("root-managed path must be a directory")
+        if (
+            root_metadata.st_uid != ROOT_UID
+            or root_metadata.st_gid != ROOT_GID
+            or stat.S_IMODE(root_metadata.st_mode) != 0o755
+        ):
+            raise InventoryBlocked(
+                "root-managed directory must be root:wheel with mode 0755"
+            )
+        try:
+            inbox_descriptor = os.open(
+                "inbox",
+                _open_readonly_nofollow(directory=True),
+                dir_fd=root_descriptor,
+            )
+        except (InventoryBlocked, OSError) as error:
+            raise InventoryBlocked(f"could not safely open inventory inbox: {error}")
+        inbox_metadata = os.fstat(inbox_descriptor)
+        if not stat.S_ISDIR(inbox_metadata.st_mode):
+            raise InventoryBlocked("inventory inbox must be a directory")
+        if inbox_metadata.st_uid != collector_uid or stat.S_IMODE(
+            inbox_metadata.st_mode
+        ) != 0o700:
+            raise InventoryBlocked(
+                f"inventory inbox must be owned by UID {collector_uid} with mode 0700"
+            )
+        return root_descriptor, inbox_descriptor
+    except Exception:
+        if inbox_descriptor is not None:
+            os.close(inbox_descriptor)
+        os.close(root_descriptor)
+        raise
+
+
+def _validate_inventory_document(data, maximum_age_seconds, now=None):
+    expected_keys = {
+        "schema_version",
+        "generated_at",
+        "complete",
+        "networks",
+        "errors",
+    }
+    if not isinstance(data, dict) or set(data) != expected_keys:
+        raise InventoryBlocked("inventory has an invalid top-level shape")
+    if (
+        isinstance(data["schema_version"], bool)
+        or not isinstance(data["schema_version"], int)
+        or data["schema_version"] != 1
+    ):
+        raise InventoryBlocked("inventory schema_version must be 1")
+    if not isinstance(data["complete"], bool):
+        raise InventoryBlocked("inventory complete must be a boolean")
+    if not isinstance(data["networks"], list):
+        raise InventoryBlocked("inventory networks must be an array")
+    if not isinstance(data["errors"], list) or any(
+        not isinstance(error, str) for error in data["errors"]
+    ):
+        raise InventoryBlocked("inventory errors must be an array of strings")
+
+    generated_at = data["generated_at"]
+    if not isinstance(generated_at, str) or not (
+        generated_at.endswith("Z") or generated_at.endswith("+00:00")
+    ):
+        raise InventoryBlocked("inventory generated_at must be a UTC timestamp")
+    try:
+        timestamp_value = generated_at
+        if timestamp_value.endswith("Z"):
+            timestamp_value = timestamp_value[:-1] + "+00:00"
+        generated = datetime.datetime.fromisoformat(timestamp_value)
+    except ValueError as error:
+        raise InventoryBlocked(f"inventory generated_at is invalid: {error}")
+    if generated.tzinfo is None or generated.utcoffset() != datetime.timedelta(0):
+        raise InventoryBlocked("inventory generated_at must use UTC")
+
+    networks = {}
+    seen_uuids = set()
+    seen_macs = set()
+    for index, network in enumerate(data["networks"]):
+        if not isinstance(network, dict) or set(network) != {"uuid", "macs"}:
+            raise InventoryBlocked(f"inventory networks[{index}] has an invalid shape")
+        host_net_uuid = network["uuid"]
+        if (
+            not isinstance(host_net_uuid, str)
+            or not CANONICAL_UUID_PATTERN.fullmatch(host_net_uuid)
+            or normalize_uuid(host_net_uuid) != host_net_uuid
+        ):
+            raise InventoryBlocked(
+                f"inventory networks[{index}].uuid is not a normalized UUID"
+            )
+        if host_net_uuid in seen_uuids:
+            raise InventoryBlocked(f"inventory contains duplicate UUID {host_net_uuid}")
+        seen_uuids.add(host_net_uuid)
+
+        macs = network["macs"]
+        if not isinstance(macs, list) or not macs:
+            raise InventoryBlocked(
+                f"inventory networks[{index}].macs must be a non-empty array"
+            )
+        normalized_macs = set()
+        for mac in macs:
+            if (
+                not isinstance(mac, str)
+                or not MAC_PATTERN.fullmatch(mac)
+                or mac != mac.lower()
+            ):
+                raise InventoryBlocked(
+                    f"inventory networks[{index}] contains a non-normalized MAC"
+                )
+            if mac in seen_macs:
+                raise InventoryBlocked(f"inventory contains duplicate MAC {mac}")
+            seen_macs.add(mac)
+            normalized_macs.add(mac)
+        networks[host_net_uuid] = normalized_macs
+
+    if data["complete"] and data["errors"]:
+        raise InventoryBlocked("complete inventory must have an empty errors array")
+
+    if now is None:
+        now = datetime.datetime.now(datetime.timezone.utc)
+    if now.tzinfo is None or now.utcoffset() != datetime.timedelta(0):
+        raise ValueError("now must be timezone-aware UTC")
+    age_seconds = (now - generated).total_seconds()
+    if age_seconds < -INVENTORY_MAX_FUTURE_SKEW_SECONDS:
+        raise InventoryBlocked("inventory generated_at is too far in the future")
+    if age_seconds > maximum_age_seconds:
+        raise InventoryWait(
+            f"inventory is stale ({int(age_seconds)} seconds old; "
+            f"maximum is {maximum_age_seconds})"
+        )
+    if not data["complete"]:
+        raise InventoryWait("inventory is marked incomplete")
+    return networks
+
+
+def read_inventory(policy, now=None):
+    if policy.inventory_path != INVENTORY_PATH:
+        raise InventoryBlocked("inventory policy path is not the fixed inbox path")
+
+    root_descriptor, inbox_descriptor = _validate_inventory_directories(
+        policy.collector_uid
+    )
+    inventory_descriptor = None
+    try:
+        try:
+            inventory_descriptor = os.open(
+                INVENTORY_PATH.name,
+                _open_readonly_nofollow(),
+                dir_fd=inbox_descriptor,
+            )
+        except FileNotFoundError:
+            raise InventoryWait("inventory file is not present")
+        except (InventoryBlocked, OSError) as error:
+            raise InventoryBlocked(f"could not safely open inventory file: {error}")
+
+        try:
+            raw = _read_open_file(
+                inventory_descriptor,
+                "inventory file",
+                policy.collector_uid,
+                0o600,
+                INVENTORY_MAX_BYTES,
+            )
+        except OSError as error:
+            raise InventoryBlocked(f"could not read inventory file: {error}")
+    finally:
+        if inventory_descriptor is not None:
+            os.close(inventory_descriptor)
+        os.close(inbox_descriptor)
+        os.close(root_descriptor)
+
+    data = _decode_json(raw, "inventory")
+    return _validate_inventory_document(
+        data,
+        policy.maximum_age_seconds,
+        now=now,
+    )
 
 
 def validate_apply_paths(config_path):
@@ -1136,13 +1564,53 @@ def main(argv=None):
             "can be repeated"
         ),
     )
+    parser.add_argument(
+        "--inventory-policy",
+        type=Path,
+        help="root-managed policy for reading the user-owned UTM inventory",
+    )
     args = parser.parse_args(argv)
+    if args.inventory_policy is not None and args.vm_directories:
+        parser.error("--vm-dir and --inventory-policy are mutually exclusive")
+    if args.inventory_policy is not None and args.apply:
+        parser.error("--inventory-policy is available only with --dry-run")
+    if args.inventory_policy is not None and not args.dry_run:
+        parser.error("--inventory-policy requires --dry-run")
     if args.config is not None and not (args.dry_run or args.apply):
         parser.error("--config requires --dry-run or --apply")
     if (args.dry_run or args.apply) and args.config is None:
         parser.error("--dry-run and --apply require --config")
 
     vm_directories = args.vm_directories or [DEFAULT_UTM_DOCUMENTS]
+
+    inventory_policy = None
+    if args.inventory_policy is not None:
+        if os.geteuid() != ROOT_UID:
+            print(
+                "DRY-RUN: --inventory-policy requires root privileges",
+                file=sys.stderr,
+            )
+            return 4
+        try:
+            validate_root_controlled_file(
+                Path(__file__),
+                "manager script",
+                expected_mode=0o644,
+                expected_gid=ROOT_GID,
+            )
+            validate_root_controlled_file(
+                args.config,
+                "configuration",
+                expected_mode=0o600,
+                expected_gid=ROOT_GID,
+            )
+            inventory_policy = load_inventory_policy(args.inventory_policy)
+        except (InventoryBlocked, OSError, ValueError) as error:
+            print(
+                f"BLOCK: inventory mode precondition failed: {error}",
+                file=sys.stderr,
+            )
+            return 3
 
     if args.apply:
         if os.geteuid() != 0:
@@ -1159,6 +1627,31 @@ def main(argv=None):
             configs = load_network_config(args.config)
         except (OSError, json.JSONDecodeError, ValueError) as error:
             parser.error(str(error))
+
+        if inventory_policy is not None:
+            try:
+                networks = read_inventory(inventory_policy)
+            except InventoryWait as error:
+                results = [
+                    PlanResult("WAIT", f"inventory is unavailable: {error}")
+                    for _ in configs
+                ]
+            except (InventoryBlocked, OSError, ValueError) as error:
+                results = [
+                    PlanResult("BLOCK", f"inventory is invalid: {error}")
+                    for _ in configs
+                ]
+            else:
+                networks, snapshot, discovery = read_inventory_planning_state(
+                    networks
+                )
+                results = [
+                    plan_network(config, networks, discovery, snapshot)
+                    for config in configs
+                ]
+            for config, result in zip(configs, results):
+                print(format_plan(config, result))
+            return planner_exit_code(results)
 
         if args.apply:
             results = apply_networks(configs, vm_directories)

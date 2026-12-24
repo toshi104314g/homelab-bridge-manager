@@ -77,19 +77,19 @@ Before each `ADD`, the manager reads interface indices before and after each dis
 
 `NOOP`, `WAIT`, and `BLOCK` plans are printed distinctly; in apply mode they are reported as `SKIPPED [NOOP|WAIT|BLOCK]` and never invoke `ifconfig`. Exit codes are `0` for successful planning/application or `NOOP`, `2` for `WAIT`, `3` for `BLOCK`, `1` for `ABORTED`/`FAILED`/`UNVERIFIED`, and `4` when root privileges or trusted installation paths are missing. Execution errors take precedence over `BLOCK`, which takes precedence over `WAIT`, when results are mixed. A nonblocking `fcntl.flock()` lock at `/var/run/homelab-bridge-manager.lock` prevents concurrent manager executions.
 
-Use Python isolated mode (`-I`) for root execution to ignore `PYTHONPATH`, Python environment variables, and user site-packages. `--apply` requires root and rejects a script or configuration path containing symlinks or any file/directory that is not root-owned or is group/world-writable. Install the script and `networks.json` at root-controlled paths such as the example paths above; pass the actual user's UTM Documents directory explicitly because root has a different home directory.
+Use Python isolated mode (`-I`) for root execution to ignore `PYTHONPATH`, Python environment variables, and user site-packages. `--apply` requires root and rejects a script or configuration path containing symlinks or any file/directory that is not root-owned or is group/world-writable. The inventory mode is a separate dry-run-only path: it requires root, reads only the fixed inbox path, and never enables the Executor.
 
 The VM `.utm/config.plist` files normally remain owned and writable by the logged-in user; their HostNetUuid and MAC data is therefore an operator-controlled trust input, not authenticated identity. FDB learning is also unauthenticated and MACs can be spoofed. A live FDB entry and ifindex revalidation reduce mistakes but do not establish trust against hostile guests/users or eliminate kernel-state races. Use `--apply` only when the UTM configurations and VMs are trusted. The LaunchDaemon template below is dry-run-only and is not installed or bootstrapped by this project.
 
 ## LaunchDaemon dry-run integration (Phase 7A)
 
-`launchd/com.toshi104314g.homelab-bridge-manager.plist.template` is a system-domain LaunchDaemon template. It runs `/usr/bin/python3 -I` as root at load and every 30 seconds. Its arguments contain only `--dry-run`; it does not enable or invoke `--apply`. The job points to the root-managed script and configuration installed during Phase 6A and to the UTM Documents directory of the account that owns the VMs. The checked-in template uses a placeholder username, not a machine-specific path. Replace it with the actual absolute path before installation. Keep `networks.json` restricted to the single `Mgmt-LAN1` network until expansion has been separately tested.
+`launchd/com.toshi104314g.homelab-bridge-manager.plist.template` is a system-domain LaunchDaemon template. It runs `/usr/bin/python3 -I` as root at load and every 30 seconds. It uses `--inventory-policy`, `--config`, and `--dry-run`; it does not use `--vm-dir` or enable `--apply`. The daemon reads network identity only from the fixed user-owned inbox, while it continues to read bridge/FDB state from macOS. Keep `networks.json` restricted to the single `Mgmt-LAN1` network until expansion has been separately tested.
 
 The job writes stdout and stderr separately under `/Library/Logs/HomelabBridgeManager`. Create the directory as `root:wheel` mode `750` and the log files as `root:wheel` mode `640`. `launchd/com.toshi104314g.homelab-bridge-manager.newsyslog.conf` supplies size-based `newsyslog` rotation: rotate each log at 1 MiB, keep at most five compressed (`gzip`) archives, and do not signal a process. This bounds normal retained log use to approximately 12 MiB across both active files and their archives, excluding brief rotation overhead. macOS `newsyslog` periodically checks the size; a log can temporarily exceed the threshold between checks.
 
-The original Phase 7A system LaunchDaemon was tested, then booted out and disabled after its TCC-restricted UTM discovery produced `UNKNOWN`/`WAIT`. Keep it disabled. This Phase 7A.1 user LaunchAgent template is not installed or registered by the project.
+The original Phase 7A system LaunchDaemon was tested with direct UTM discovery, then booted out and disabled after TCC denied access. Keep it disabled. The updated inbox-based LaunchDaemon and LaunchAgent templates are not installed or registered by the project.
 
-1. Install the root-controlled script and the one-network `networks.json` as in Phase 6A. Confirm owner, mode, ACLs, and that every parent directory is not group/world writable. Create the log directory and files:
+1. Install the root-controlled manager, Collector, and one-network `networks.json` as in Phase 6A. Confirm owner, mode, ACLs, and that every root-controlled parent directory is not group/world writable. Create the log directory and files as before. Create the inbox as the Collector user with mode `700`:
 
    ```sh
    sudo install -d -o root -g wheel -m 750 /Library/Logs/HomelabBridgeManager
@@ -99,24 +99,29 @@ The original Phase 7A system LaunchDaemon was tested, then booted out and disabl
      /Library/Logs/HomelabBridgeManager/stderr.log
    sudo chmod 640 /Library/Logs/HomelabBridgeManager/stdout.log \
      /Library/Logs/HomelabBridgeManager/stderr.log
+   sudo install -d -o your-short-name -g staff -m 700 \
+     /Library/HomelabBridgeManager/inbox
    ```
 
-2. Install a copy of the template and replace `REPLACE_WITH_UTM_USER` with the actual short account name whose UTM VMs are being discovered. If UTM Documents is stored elsewhere, use that real absolute path instead. Do not leave `$HOME`, `~`, or the placeholder in the installed plist.
+2. Make a private deployment copy of `inventory-policy.example.json`, replace its string placeholder `collector_uid` with the numeric UID from `id -u your-short-name`, and install it root-owned with mode `600`. Do not change the fixed `inventory_path` or raise `maximum_age_seconds` above 60. Install the LaunchDaemon template; it has no user-specific VM path. In the private user LaunchAgent plist, set `--vm-dir` to the actual absolute VM directory (for example, `/Users/your-short-name/VirtualMachines`).
 
    ```sh
+   cp inventory-policy.example.json "$HOME/inventory-policy.json"
+   # Edit collector_uid in this private copy before installation.
+   sudo install -o root -g wheel -m 600 \
+     "$HOME/inventory-policy.json" \
+     /Library/HomelabBridgeManager/inventory-policy.json
+
    LABEL=com.toshi104314g.homelab-bridge-manager
    PLIST="/Library/LaunchDaemons/$LABEL.plist"
    sudo install -o root -g wheel -m 644 \
      launchd/com.toshi104314g.homelab-bridge-manager.plist.template \
      "$PLIST"
-   sudo /usr/libexec/PlistBuddy -c \
-     "Set :ProgramArguments:4 /Users/your-short-name/Library/Containers/com.utmapp.UTM/Data/Documents" \
-     "$PLIST"
    sudo plutil -lint "$PLIST"
    sudo plutil -p "$PLIST"
    ```
 
-   Verify `Label`, `UserName`, `ProgramArguments`, `StartInterval`, `RunAtLoad`, `KeepAlive`, `StandardOutPath`, and `StandardErrorPath`. The final argument must be `--dry-run`; reject the plist if it contains `--apply`. Verify the config is only Mgmt-LAN1.
+   Verify `Label`, `UserName`, `ProgramArguments`, `StartInterval`, `RunAtLoad`, `KeepAlive`, `StandardOutPath`, and `StandardErrorPath`. The daemon arguments must contain `--inventory-policy` and end in `--dry-run`; reject the plist if it contains `--apply` or `--vm-dir`. Verify the config is only Mgmt-LAN1.
 
 3. Install and preview the rotation policy:
 
@@ -129,27 +134,14 @@ The original Phase 7A system LaunchDaemon was tested, then booted out and disabl
 
    The `-n` option is a preview and does not rotate logs. Confirm the installed log paths and settings before proceeding.
 
-4. Do not bootstrap while UTM configuration access is still denied. The current service is booted out and disabled. Only after resolving TCC access, confirming a successful root Dry Run, and receiving separate approval, re-enable and load it:
-
-   ```sh
-   sudo launchctl enable system/com.toshi104314g.homelab-bridge-manager
-   sudo launchctl bootstrap system "$PLIST"
-   sudo launchctl print system/com.toshi104314g.homelab-bridge-manager
-   ```
-
-   To unload it for the current boot:
+4. Do not register either job as part of this phase. Keep the system LaunchDaemon booted out and disabled. If it was previously loaded, unload and disable it:
 
    ```sh
    sudo launchctl bootout system/com.toshi104314g.homelab-bridge-manager
-   ```
-
-   To keep it disabled across reboot, also run:
-
-   ```sh
    sudo launchctl disable system/com.toshi104314g.homelab-bridge-manager
    ```
 
-   View output and errors with:
+   A later integration test must first confirm fresh Collector output and receive separate approval before enabling or bootstrapping either job. View daemon output and errors with:
 
    ```sh
    sudo tail -f /Library/Logs/HomelabBridgeManager/stdout.log
@@ -158,43 +150,28 @@ The original Phase 7A system LaunchDaemon was tested, then booted out and disabl
 
 ### UTM configuration access, TCC, and permissions
 
-A system LaunchDaemon runs as root, but root ownership does not automatically bypass macOS TCC privacy controls for a user's `Library/Containers` data. A successful Dry Run from Terminal is not proof that the system LaunchDaemon has the same TCC access. Do not treat `WAIT`, `Operation not permitted`, an unreadable `config.plist`, or an empty/incomplete discovery as success; inspect the reported reason and logs.
+The original system LaunchDaemon accessed UTM's sandbox container directly and was denied by TCC. The Phase 7A.2 Inventory mode does not read UTM config files; the user LaunchAgent/Collector does. A successful manual run is not proof that launchd has the same TCC access. Do not treat `WAIT`, `Operation not permitted`, an unreadable `config.plist`, or an incomplete inventory as a successful empty scan.
 
-If launchd cannot read UTM settings:
+If the Collector reports an access error, inspect the user LaunchAgent and its logs, then check unified logs and the actual `--vm-dir` path:
 
-1. Inspect the service's state and last exit status, then read both daemon logs:
+```sh
+DOMAIN="gui/$(id -u)"
+launchctl print "$DOMAIN/com.toshi104314g.homelab-bridge-manager.inventory"
+tail -n 100 "$HOME/Library/Logs/HomelabBridgeManager/inventory.stdout.log"
+tail -n 100 "$HOME/Library/Logs/HomelabBridgeManager/inventory.stderr.log"
+sudo log show --last 15m --style compact \
+  --predicate 'subsystem == "com.apple.TCC" OR eventMessage CONTAINS[c] "Operation not permitted" OR eventMessage CONTAINS[c] "config.plist"'
+```
 
-   ```sh
-   sudo launchctl print system/com.toshi104314g.homelab-bridge-manager
-   sudo tail -n 100 /Library/Logs/HomelabBridgeManager/stdout.log
-   sudo tail -n 100 /Library/Logs/HomelabBridgeManager/stderr.log
-   ```
-
-2. Check unified logs for TCC denials and filesystem errors:
-
-   ```sh
-   sudo log show --last 15m --style compact \
-     --predicate 'subsystem == "com.apple.TCC" OR eventMessage CONTAINS[c] "Operation not permitted" OR eventMessage CONTAINS[c] "config.plist"'
-   ```
-
-3. Inspect ownership, POSIX permissions, ACLs, and flags along the actual VM path. Include the relevant `.utm/config.plist` files:
-
-   ```sh
-   sudo ls -ldeO@ /Users/your-short-name \
-     /Users/your-short-name/Library \
-     /Users/your-short-name/Library/Containers \
-     /Users/your-short-name/Library/Containers/com.utmapp.UTM \
-     /Users/your-short-name/Library/Containers/com.utmapp.UTM/Data \
-     /Users/your-short-name/Library/Containers/com.utmapp.UTM/Data/Documents
-   ```
-
-4. If logs identify a TCC denial, determine which executable macOS attributes the access to and grant only the required privacy access using the supported local policy for that macOS version (or an approved PPPC profile). Do not assume that running as root is sufficient, do not suppress the read error, and do not proceed with periodic operation until a launched Dry Run can read all required UTM configurations and reports the expected plan. After any permission change, re-enable/bootstrap the job only with separate approval, then inspect `launchctl print` and the logs.
+Inspect ownership, POSIX permissions, ACLs, and flags on the configured VM directory and its `.utm/config.plist` files. Do not bypass TCC, ignore read errors, grant Full Disk Access, or broaden permissions automatically. Resolve access only through an administrator-approved least-privilege policy; alternatively, use UTM's supported VM Move operation to place the VM outside the protected container and verify Collector access there. The root reader maps missing/stale/incomplete inventory to `WAIT` and malformed or unsafe inventory to `BLOCK`.
 
 ## User-owned UTM inventory collection (Phase 7A.1)
 
-The Phase 7A system LaunchDaemon was denied access to UTM's sandbox container by TCC. `utm-inventory-collector.py` separates only the UTM-config discovery step: it runs as the logged-in user in a LaunchAgent, reads one or more UTM Documents directories, `.utm` bundles, or `config.plist` files, and writes a JSON inventory. It never uses `sudo`, invokes `ifconfig`, or changes network configuration. The existing Planner and Executor remain independent; root-side inventory consumption is not implemented in this phase.
+The Phase 7A system LaunchDaemon was denied access to UTM's sandbox container by TCC. `utm-inventory-collector.py` separates only UTM-config discovery: it runs as the logged-in user in a LaunchAgent, reads one or more VM directories, `.utm` bundles, or `config.plist` files, and atomically writes the JSON inventory to `/Library/HomelabBridgeManager/inbox/utm-inventory.json`. It never uses `sudo`, invokes `ifconfig`, or changes network configuration. The current LaunchAgent template points to `/Users/REPLACE_WITH_UTM_USER/VirtualMachines`; replace that placeholder in the private installed copy.
 
-The inventory is an **untrusted input**, not proof of VM or MAC identity. It is generated from user-controlled UTM configuration files and can be altered by that user. Mode `600` limits access to the owner, but does not make the contents authentic. A future root reader must validate the schema, owner, mode, age, and `complete` state, and must not treat a user-produced inventory as authenticated authorization to change networking.
+The inventory is an **untrusted input**, not proof of VM or MAC identity. It is generated from user-controlled UTM configuration files and can be altered by that user. Mode `600` limits access to the owner, but does not make the contents authentic. The Phase 7A.2 root reader validates the fixed path, directory/file types, owner, modes, size, schema, identities, freshness, and `complete` state. It never treats a user-produced inventory as authenticated authorization to change networking.
+
+`complete=true` means that every configured search root was scanned successfully; it does not prove that the configured roots include every VM on the Mac. The current `nictestvm3` move test covers only that VM directory. Do not use a partial test inventory for future Apply or automatic operation; first include and verify all required VM roots.
 
 Schema version 1 has this shape:
 
@@ -217,29 +194,28 @@ UUIDs are normalized to uppercase, MACs to lowercase, and lists are sorted. Mult
 
 The collector first atomically publishes an incomplete marker, then publishes the collected result using a same-directory temporary file, mode `600`, and `os.replace()`. Thus a collection error replaces any previous complete result with an incomplete inventory, rather than leaving a stale success in place. If it cannot write the marker or final result, it reports failure on stderr and exits nonzero; it does not claim that the old inventory is current.
 
-The LaunchAgent template is `launchd/com.toshi104314g.homelab-bridge-manager.inventory.plist.template`. It runs as the logged-in user at load and every 15 seconds (`KeepAlive=false`, `RunAtLoad=true`); it contains no username specific to a machine. The following is an installation example only; **do not register it as part of this phase**:
+The LaunchAgent template is `launchd/com.toshi104314g.homelab-bridge-manager.inventory.plist.template`. It runs as the logged-in user at load and every 15 seconds (`KeepAlive=false`, `RunAtLoad=true`); the checked-in template has no actual username. The inbox must already exist and be owned by this user with mode `700`. The following is an installation example only; **do not register it as part of this phase**:
 
 ```sh
 LABEL=com.toshi104314g.homelab-bridge-manager.inventory
 PLIST="$HOME/Library/LaunchAgents/$LABEL.plist"
-DATA_DIR="$HOME/Library/Application Support/HomelabBridgeManager"
 LOG_DIR="$HOME/Library/Logs/HomelabBridgeManager"
 
-mkdir -p "$HOME/Library/LaunchAgents" "$DATA_DIR" "$LOG_DIR"
-chmod 700 "$DATA_DIR"
+mkdir -p "$HOME/Library/LaunchAgents" "$LOG_DIR"
 touch "$LOG_DIR/inventory.stdout.log" "$LOG_DIR/inventory.stderr.log"
 chmod 600 "$LOG_DIR/inventory.stdout.log" "$LOG_DIR/inventory.stderr.log"
 
 install -m 600 \
   launchd/com.toshi104314g.homelab-bridge-manager.inventory.plist.template \
   "$PLIST"
-# Replace every REPLACE_WITH_UTM_USER in this private copy with the account's
-# actual short name, and add another --vm-dir/path pair for each extra root.
+# Replace REPLACE_WITH_UTM_USER in the --vm-dir value with the actual short name.
+/usr/libexec/PlistBuddy -c \
+  "Set :ProgramArguments:4 /Users/your-short-name/VirtualMachines" "$PLIST"
 plutil -lint "$PLIST"
 plutil -p "$PLIST"
 ```
 
-Install the collector at the absolute path used by the template, readable by the user but not user-writable (for example, root-owned `/Library/HomelabBridgeManager/utm-inventory-collector.py`). Ensure the manager script beside it is also readable:
+Install the Collector at the absolute path used by the template, readable by the user but not user-writable (for example, root-owned `/Library/HomelabBridgeManager/utm-inventory-collector.py`). Ensure the manager script beside it is also readable:
 
 ```sh
 sudo install -d -o root -g wheel -m 755 /Library/HomelabBridgeManager
@@ -248,19 +224,49 @@ sudo install -o root -g wheel -m 755 \
   /Library/HomelabBridgeManager/utm-inventory-collector.py
 ```
 
-Run a one-shot check as the logged-in user before considering future registration:
+Run a one-shot check as the logged-in user before considering future registration. It writes only to the inbox path:
 
 ```sh
 /usr/bin/python3 -I /Library/HomelabBridgeManager/utm-inventory-collector.py \
-  --vm-dir "$HOME/Library/Containers/com.utmapp.UTM/Data/Documents" \
-  --output "$HOME/Library/Application Support/HomelabBridgeManager/utm-inventory.json"
+  --vm-dir "$HOME/VirtualMachines" \
+  --output /Library/HomelabBridgeManager/inbox/utm-inventory.json
 stat -f '%Sp %Su %N' \
-  "$HOME/Library/Application Support/HomelabBridgeManager/utm-inventory.json"
+  /Library/HomelabBridgeManager/inbox/utm-inventory.json
 ```
 
 Exit `0` means collection completed, exit `2` means an incomplete inventory was written, and exit `1` means the collector could not complete its write/operation. Do not ignore stderr or interpret an incomplete inventory as an empty successful scan. An accessible search root containing no VMs yields `complete: true` and an empty `networks` array.
 
-This user LaunchAgent reads UTM config in that user's context, which may avoid the system LaunchDaemon's TCC denial; it does not bypass TCC. If access remains denied, inspect the collector's stderr and macOS privacy logs. Do not grant Full Disk Access, change TCC/PPPC, or broaden filesystem permissions automatically. Resolve access only through an administrator-approved, least-privilege policy and verify a complete inventory before any later consumer is built. No LaunchAgent registration, root Inventory Reader, or VM/network operation is part of Phase 7A.1.
+This user LaunchAgent reads UTM config in that user's context, which may avoid the system LaunchDaemon's TCC denial; it does not bypass TCC. If access remains denied, inspect the Collector's stderr and macOS privacy logs. Do not grant Full Disk Access, change TCC/PPPC, or broaden filesystem permissions automatically. The Phase 7A.1 implementation does not register either launchd job or perform VM/network operations.
+
+## Root-side inventory reader (Phase 7A.2)
+
+The manager accepts `--inventory-policy` only with `--config` and `--dry-run`. It is mutually exclusive with `--vm-dir`; combining it with `--apply` is rejected. Inventory errors never fall back to direct UTM discovery. This mode requires root and validates the manager script, config, and policy as root-controlled inputs.
+
+`inventory-policy.example.json` shows the policy format. Install a private root-owned copy as `/Library/HomelabBridgeManager/inventory-policy.json`, mode `600`; set `collector_uid` to the actual numeric UID of the LaunchAgent user. The reader accepts a maximum age from 1 through 60 seconds and a small, fixed 5-second allowance for future clock skew. The policy path must name the fixed inbox file; the inventory cannot supply a path or command.
+
+The expected ownership and modes are:
+
+| Path | Owner | Mode |
+| --- | --- | --- |
+| `/Library/HomelabBridgeManager/` | `root:wheel` | `755` |
+| `homelab-bridge-manager.py`, `utm-inventory-collector.py` | `root:wheel` | `644`, `755` |
+| `networks.json`, `inventory-policy.json` | `root:wheel` | `600` |
+| `/Library/HomelabBridgeManager/inbox/` | Collector user | `700` |
+| `inbox/utm-inventory.json` | Collector user | `600` |
+
+The Reader opens the fixed inbox relative to directory file descriptors with no-follow and nonblocking flags, then verifies file type, UID, mode, and a 1 MiB maximum size using `fstat()`. This prevents symlink traversal and FIFO hangs. It rejects duplicate JSON keys, unsupported schema versions, noncanonical UUID/MAC values, duplicate UUIDs or MACs, malformed shapes, incomplete errors on a purportedly complete inventory, and invalid timestamps. Missing, stale, or `complete=false` inventory produces `WAIT` (exit 2); unsafe file metadata or invalid content produces `BLOCK` (exit 3). A complete empty network list is valid input and proceeds through the existing Planner, which will decide the configured network status.
+
+Example dry-run invocation:
+
+```sh
+sudo /usr/bin/python3 -I \
+  /Library/HomelabBridgeManager/homelab-bridge-manager.py \
+  --inventory-policy /Library/HomelabBridgeManager/inventory-policy.json \
+  --config /Library/HomelabBridgeManager/networks.json \
+  --dry-run
+```
+
+The updated LaunchDaemon template uses this inventory mode but remains unregistered and disabled. Phase 7A.2 does not modify the real LaunchAgent/LaunchDaemon, start a VM, or execute network changes. Launchd integration and VM startup testing remain Phase 7A.3.
 
 ## Tests
 
