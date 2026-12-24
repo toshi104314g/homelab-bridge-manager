@@ -31,6 +31,8 @@ INVENTORY_PATH = INVENTORY_DIRECTORY / "utm-inventory.json"
 EXECUTOR_STATE_DIRECTORY = HOMELAB_MANAGER_DIRECTORY / "state"
 EXECUTOR_STATE_PATH = EXECUTOR_STATE_DIRECTORY / "executor-state.json"
 EXECUTOR_STATE_MAX_BYTES = 16 * 1024
+TRANSACTION_GUARD_PATH = EXECUTOR_STATE_DIRECTORY / "transaction-guard.json"
+TRANSACTION_GUARD_MAX_BYTES = 16 * 1024
 DEFAULT_APPLY_LOCK = Path("/var/run/homelab-bridge-manager.lock")
 IFCONFIG_TIMEOUT_SECONDS = 10
 APPLY_TIMEOUT_SECONDS = 5
@@ -136,6 +138,7 @@ class ExecutionResult:
     reason: str
     bridge: Optional[str] = None
     plan_action: Optional[str] = None
+    state_error: Optional[str] = None
 
 
 class LockUnavailable(Exception):
@@ -150,6 +153,12 @@ class ExecutorStateError(Exception):
 class ExecutorState:
     status: str
     updated_at: str
+    reason: str
+
+
+@dataclass(frozen=True)
+class TransactionGuard:
+    created_at: str
     reason: str
 
 
@@ -710,12 +719,19 @@ def format_plan(config, result):
 def format_execution(config, result):
     bridge = f" ({result.bridge})" if result.bridge else ""
     action = f" [{result.plan_action}]" if result.plan_action else ""
-    return f"APPLY {config.name}: {result.status}{action}{bridge} - {result.reason}"
+    state_error = (
+        f"; state error: {result.state_error}" if result.state_error else ""
+    )
+    return (
+        f"APPLY {config.name}: {result.status}{action}{bridge} - "
+        f"{result.reason}{state_error}"
+    )
 
 
 def apply_exit_code(results):
     if any(
         result.status in {"ABORTED", "FAILED", "UNVERIFIED"}
+        or result.state_error is not None
         for result in results.values()
     ):
         return 1
@@ -1521,61 +1537,110 @@ def _open_executor_state_directory(
             os.close(parent_descriptor)
 
 
-def _read_executor_state_at(
-    directory_descriptor, expected_uid, expected_gid
+def _read_state_document_at(
+    directory_descriptor,
+    filename,
+    label,
+    max_bytes,
+    expected_uid,
+    expected_gid,
+    allow_missing=False,
 ):
-    filename = EXECUTOR_STATE_PATH.name
     try:
         descriptor = os.open(
             filename, _state_file_flags(), dir_fd=directory_descriptor
         )
     except FileNotFoundError as error:
+        if allow_missing:
+            return None
+        if label == "executor state":
+            raise ExecutorStateError(
+                "executor state file is missing; run --state-init"
+            ) from error
         raise ExecutorStateError(
-            "executor state file is missing; run --state-init"
+            f"{label} file is missing"
         ) from error
     except OSError as error:
         raise ExecutorStateError(
-            f"could not safely open executor state file: {error}"
+            f"could not safely open {label} file: {error}"
         ) from error
 
     try:
         metadata = os.fstat(descriptor)
         if not stat.S_ISREG(metadata.st_mode):
-            raise ExecutorStateError("executor state file must be regular")
+            raise ExecutorStateError(f"{label} file must be regular")
         if metadata.st_uid != expected_uid or metadata.st_gid != expected_gid:
             raise ExecutorStateError(
-                f"executor state file must be owned by UID {expected_uid}, "
+                f"{label} file must be owned by UID {expected_uid}, "
                 f"GID {expected_gid}"
             )
         if stat.S_IMODE(metadata.st_mode) != 0o600:
-            raise ExecutorStateError("executor state file mode must be 0600")
-        if metadata.st_size > EXECUTOR_STATE_MAX_BYTES:
-            raise ExecutorStateError("executor state file exceeds size limit")
+            raise ExecutorStateError(f"{label} file mode must be 0600")
+        if metadata.st_size > max_bytes:
+            raise ExecutorStateError(f"{label} file exceeds size limit")
 
         chunks = []
         total = 0
-        while total <= EXECUTOR_STATE_MAX_BYTES:
+        while total <= max_bytes:
             chunk = os.read(
                 descriptor,
-                min(4096, EXECUTOR_STATE_MAX_BYTES + 1 - total),
+                min(4096, max_bytes + 1 - total),
             )
             if not chunk:
                 break
             chunks.append(chunk)
             total += len(chunk)
-        if total > EXECUTOR_STATE_MAX_BYTES:
-            raise ExecutorStateError("executor state file exceeds size limit")
+        if total > max_bytes:
+            raise ExecutorStateError(f"{label} file exceeds size limit")
     except OSError as error:
         raise ExecutorStateError(
-            f"could not read executor state file: {error}"
+            f"could not read {label} file: {error}"
         ) from error
     finally:
         os.close(descriptor)
 
     try:
-        data = _decode_json(b"".join(chunks), "executor state")
+        return _decode_json(b"".join(chunks), label)
     except InventoryBlocked as error:
         raise ExecutorStateError(str(error)) from error
+
+
+def _validate_state_timestamp(value, label):
+    if not isinstance(value, str) or not value.endswith("Z") or len(value) > 40:
+        raise ExecutorStateError(f"{label} must be a UTC timestamp")
+    try:
+        parsed_timestamp = datetime.datetime.fromisoformat(
+            value[:-1] + "+00:00"
+        )
+    except ValueError as error:
+        raise ExecutorStateError(f"{label} must be a UTC timestamp") from error
+    if parsed_timestamp.utcoffset() != datetime.timedelta(0):
+        raise ExecutorStateError(f"{label} must be UTC")
+
+
+def _validate_state_reason(reason, label):
+    if (
+        not isinstance(reason, str)
+        or not reason.strip()
+        or len(reason) > 512
+        or any(ord(character) < 32 or ord(character) == 127 for character in reason)
+    ):
+        raise ExecutorStateError(f"{label} is invalid")
+
+
+def _read_executor_state_at(directory_descriptor, expected_uid, expected_gid):
+    data = _read_state_document_at(
+        directory_descriptor,
+        EXECUTOR_STATE_PATH.name,
+        "executor state",
+        EXECUTOR_STATE_MAX_BYTES,
+        expected_uid,
+        expected_gid,
+    )
+    if data is None:
+        raise ExecutorStateError(
+            "executor state file is missing; run --state-init"
+        )
     expected_keys = {"schema_version", "status", "updated_at", "reason"}
     if not isinstance(data, dict) or set(data) != expected_keys:
         raise ExecutorStateError("executor state has an invalid shape")
@@ -1595,29 +1660,8 @@ def _read_executor_state_at(
         "INHIBITED",
     }:
         raise ExecutorStateError("executor state status is unsupported")
-    if (
-        not isinstance(updated_at, str)
-        or not updated_at.endswith("Z")
-        or len(updated_at) > 40
-    ):
-        raise ExecutorStateError("executor state updated_at must be a UTC timestamp")
-    try:
-        parsed_timestamp = datetime.datetime.fromisoformat(
-            updated_at[:-1] + "+00:00"
-        )
-    except ValueError as error:
-        raise ExecutorStateError(
-            "executor state updated_at must be a UTC timestamp"
-        ) from error
-    if parsed_timestamp.utcoffset() != datetime.timedelta(0):
-        raise ExecutorStateError("executor state updated_at must be UTC")
-    if (
-        not isinstance(reason, str)
-        or not reason.strip()
-        or len(reason) > 512
-        or any(ord(character) < 32 or ord(character) == 127 for character in reason)
-    ):
-        raise ExecutorStateError("executor state reason is invalid")
+    _validate_state_timestamp(updated_at, "executor state updated_at")
+    _validate_state_reason(reason, "executor state reason")
     return ExecutorState(status, updated_at, reason)
 
 
@@ -1633,6 +1677,53 @@ def _read_executor_state_directory(
     )
     try:
         return _read_executor_state_at(
+            directory_descriptor, expected_uid, expected_gid
+        )
+    finally:
+        os.close(directory_descriptor)
+
+
+def _read_transaction_guard_at(directory_descriptor, expected_uid, expected_gid):
+    data = _read_state_document_at(
+        directory_descriptor,
+        TRANSACTION_GUARD_PATH.name,
+        "transaction guard",
+        TRANSACTION_GUARD_MAX_BYTES,
+        expected_uid,
+        expected_gid,
+        allow_missing=True,
+    )
+    if data is None:
+        return None
+    expected_keys = {"schema_version", "created_at", "reason"}
+    if not isinstance(data, dict) or set(data) != expected_keys:
+        raise ExecutorStateError("transaction guard has an invalid shape")
+    schema_version = data["schema_version"]
+    created_at = data["created_at"]
+    reason = data["reason"]
+    if (
+        isinstance(schema_version, bool)
+        or not isinstance(schema_version, int)
+        or schema_version != 1
+    ):
+        raise ExecutorStateError("transaction guard schema_version must be 1")
+    _validate_state_timestamp(created_at, "transaction guard created_at")
+    _validate_state_reason(reason, "transaction guard reason")
+    return TransactionGuard(created_at, reason)
+
+
+def _read_transaction_guard_directory(
+    state_directory, parent_directory, expected_uid, expected_gid
+):
+    directory_descriptor = _open_executor_state_directory(
+        state_directory,
+        parent_directory,
+        False,
+        expected_uid,
+        expected_gid,
+    )
+    try:
+        return _read_transaction_guard_at(
             directory_descriptor, expected_uid, expected_gid
         )
     finally:
@@ -1670,6 +1761,37 @@ def _persist_executor_state(
     expected_current_status=None,
     create_only=False,
 ):
+    _persist_state_document(
+        {
+            "schema_version": 1,
+            "status": state.status,
+            "updated_at": state.updated_at,
+            "reason": state.reason,
+        },
+        EXECUTOR_STATE_PATH.name,
+        "executor state",
+        EXECUTOR_STATE_MAX_BYTES,
+        state_directory,
+        parent_directory,
+        expected_uid,
+        expected_gid,
+        expected_current_status=expected_current_status,
+        create_only=create_only,
+    )
+
+
+def _persist_state_document(
+    document,
+    filename,
+    label,
+    max_bytes,
+    state_directory,
+    parent_directory,
+    expected_uid,
+    expected_gid,
+    expected_current_status=None,
+    create_only=False,
+):
     directory_descriptor = _open_executor_state_directory(
         state_directory,
         parent_directory,
@@ -1677,13 +1799,19 @@ def _persist_executor_state(
         expected_uid,
         expected_gid,
     )
-    temporary_name = f".executor-state.{os.getpid()}.{os.urandom(8).hex()}"
+    if filename not in {
+        EXECUTOR_STATE_PATH.name,
+        TRANSACTION_GUARD_PATH.name,
+    }:
+        os.close(directory_descriptor)
+        raise ExecutorStateError("unsupported executor state filename")
+    temporary_name = f".{filename}.{os.getpid()}.{os.urandom(8).hex()}"
     temporary_descriptor = -1
     try:
         if create_only:
             try:
                 os.stat(
-                    EXECUTOR_STATE_PATH.name,
+                    filename,
                     dir_fd=directory_descriptor,
                     follow_symlinks=False,
                 )
@@ -1691,9 +1819,9 @@ def _persist_executor_state(
                 pass
             else:
                 raise ExecutorStateError(
-                    "executor state already exists; initialization will not replace it"
+                    f"{label} already exists; initialization will not replace it"
                 )
-        else:
+        elif filename == EXECUTOR_STATE_PATH.name:
             current_state = _read_executor_state_at(
                 directory_descriptor, expected_uid, expected_gid
             )
@@ -1707,15 +1835,10 @@ def _persist_executor_state(
                 )
 
         payload = json.dumps(
-            {
-                "schema_version": 1,
-                "status": state.status,
-                "updated_at": state.updated_at,
-                "reason": state.reason,
-            },
-            ensure_ascii=False,
-            sort_keys=True,
+            document, ensure_ascii=False, sort_keys=True
         ).encode("utf-8") + b"\n"
+        if len(payload) > max_bytes:
+            raise ExecutorStateError(f"{label} exceeds size limit")
         flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
         flags |= getattr(os, "O_NOFOLLOW", 0)
         if hasattr(os, "O_CLOEXEC"):
@@ -1736,9 +1859,7 @@ def _persist_executor_state(
             or metadata.st_gid != expected_gid
             or stat.S_IMODE(metadata.st_mode) != 0o600
         ):
-            raise ExecutorStateError(
-                "temporary executor state file has unsafe metadata"
-            )
+            raise ExecutorStateError(f"temporary {label} file has unsafe metadata")
         offset = 0
         while offset < len(payload):
             written = os.write(temporary_descriptor, payload[offset:])
@@ -1750,7 +1871,7 @@ def _persist_executor_state(
         temporary_descriptor = -1
         os.replace(
             temporary_name,
-            EXECUTOR_STATE_PATH.name,
+            filename,
             src_dir_fd=directory_descriptor,
             dst_dir_fd=directory_descriptor,
         )
@@ -1759,7 +1880,7 @@ def _persist_executor_state(
         raise
     except OSError as error:
         raise ExecutorStateError(
-            f"could not durably store executor state: {error}"
+            f"could not durably store {label}: {error}"
         ) from error
     finally:
         if temporary_descriptor >= 0:
@@ -1767,6 +1888,39 @@ def _persist_executor_state(
         with contextlib.suppress(OSError):
             os.unlink(temporary_name, dir_fd=directory_descriptor)
         os.close(directory_descriptor)
+
+
+def _make_transaction_guard(reason):
+    return TransactionGuard(
+        created_at=datetime.datetime.now(datetime.timezone.utc)
+        .isoformat(timespec="seconds")
+        .replace("+00:00", "Z"),
+        reason=_safe_state_reason(reason),
+    )
+
+
+def _persist_transaction_guard(
+    guard,
+    state_directory,
+    parent_directory,
+    expected_uid,
+    expected_gid,
+):
+    _persist_state_document(
+        {
+            "schema_version": 1,
+            "created_at": guard.created_at,
+            "reason": guard.reason,
+        },
+        TRANSACTION_GUARD_PATH.name,
+        "transaction guard",
+        TRANSACTION_GUARD_MAX_BYTES,
+        state_directory,
+        parent_directory,
+        expected_uid,
+        expected_gid,
+        create_only=True,
+    )
 
 
 def read_executor_state(
@@ -1782,6 +1936,74 @@ def read_executor_state(
     return _read_executor_state_directory(
         state_directory, parent_directory, expected_uid, expected_gid
     )
+
+
+def read_transaction_guard(
+    state_directory=None,
+    parent_directory=None,
+    expected_uid=None,
+    expected_gid=None,
+):
+    state_directory = state_directory or EXECUTOR_STATE_DIRECTORY
+    parent_directory = parent_directory or HOMELAB_MANAGER_DIRECTORY
+    expected_uid = ROOT_UID if expected_uid is None else expected_uid
+    expected_gid = ROOT_GID if expected_gid is None else expected_gid
+    return _read_transaction_guard_directory(
+        state_directory, parent_directory, expected_uid, expected_gid
+    )
+
+
+def _transaction_guard_exists(
+    state_directory, parent_directory, expected_uid, expected_gid
+):
+    directory_descriptor = _open_executor_state_directory(
+        state_directory,
+        parent_directory,
+        False,
+        expected_uid,
+        expected_gid,
+    )
+    try:
+        try:
+            os.stat(
+                TRANSACTION_GUARD_PATH.name,
+                dir_fd=directory_descriptor,
+                follow_symlinks=False,
+            )
+        except FileNotFoundError:
+            return False
+        return True
+    except OSError as error:
+        raise ExecutorStateError(
+            f"could not inspect transaction guard: {error}"
+        ) from error
+    finally:
+        os.close(directory_descriptor)
+
+
+def _remove_transaction_guard(
+    state_directory, parent_directory, expected_uid, expected_gid
+):
+    directory_descriptor = _open_executor_state_directory(
+        state_directory,
+        parent_directory,
+        False,
+        expected_uid,
+        expected_gid,
+    )
+    try:
+        try:
+            os.unlink(TRANSACTION_GUARD_PATH.name, dir_fd=directory_descriptor)
+        except FileNotFoundError:
+            return False
+        os.fsync(directory_descriptor)
+        return True
+    except OSError as error:
+        raise ExecutorStateError(
+            f"could not durably remove transaction guard: {error}"
+        ) from error
+    finally:
+        os.close(directory_descriptor)
 
 
 def initialize_executor_state(
@@ -1802,6 +2024,12 @@ def initialize_executor_state(
         expected_gid,
     )
     os.close(directory_descriptor)
+    if _transaction_guard_exists(
+        state_directory, parent_directory, expected_uid, expected_gid
+    ):
+        raise ExecutorStateError(
+            "transaction guard exists; --state-init cannot bypass it"
+        )
     _persist_executor_state(
         _make_executor_state("READY", "initialized by administrator"),
         state_directory,
@@ -1837,9 +2065,13 @@ def clear_executor_inhibition(
     current_state = read_executor_state(
         state_directory, parent_directory, expected_uid, expected_gid
     )
-    if current_state.status not in {"INHIBITED", "IN_PROGRESS"}:
+    guard_exists = _transaction_guard_exists(
+        state_directory, parent_directory, expected_uid, expected_gid
+    )
+    if current_state.status not in {"INHIBITED", "IN_PROGRESS"} and not guard_exists:
         raise ExecutorStateError(
-            f"executor state is {current_state.status}; it is not inhibited"
+            f"executor state is {current_state.status} and no transaction guard "
+            "is present; it is not inhibited"
         )
     _persist_executor_state(
         _make_executor_state("READY", f"cleared by administrator: {reason}"),
@@ -1849,6 +2081,16 @@ def clear_executor_inhibition(
         expected_gid,
         expected_current_status=current_state.status,
     )
+    if guard_exists:
+        try:
+            _remove_transaction_guard(
+                state_directory, parent_directory, expected_uid, expected_gid
+            )
+        except ExecutorStateError as error:
+            raise ExecutorStateError(
+                "executor state is READY with the administrator's reason "
+                f"recorded, but transaction guard cleanup failed: {error}"
+            ) from error
 
 
 def mark_following_networks_aborted(configs, start_index, results):
@@ -1876,6 +2118,7 @@ def apply_networks(
     state_owner_uid = ROOT_UID if state_owner_uid is None else state_owner_uid
     state_owner_gid = ROOT_GID if state_owner_gid is None else state_owner_gid
     state_in_progress = False
+    guard_active = False
 
     def persist_state(status, reason, expected_current_status=None):
         _persist_executor_state(
@@ -1925,6 +2168,17 @@ def apply_networks(
                 raise ExecutorStateError(
                     f"state is {current_state.status}; administrator action "
                     "is required before another Apply"
+                )
+            current_guard = read_transaction_guard(
+                state_directory,
+                state_parent_directory,
+                state_owner_uid,
+                state_owner_gid,
+            )
+            if current_guard is not None:
+                raise ExecutorStateError(
+                    "transaction guard is present; administrator action is "
+                    f"required before another Apply ({current_guard.reason})"
                 )
 
             networks, snapshot, discovery, interface_indices = (
@@ -2060,6 +2314,29 @@ def apply_networks(
                     )
                     continue
 
+                if not guard_active:
+                    try:
+                        _persist_transaction_guard(
+                            _make_transaction_guard(f"applying {config.name}"),
+                            state_directory,
+                            state_parent_directory,
+                            state_owner_uid,
+                            state_owner_gid,
+                        )
+                    except ExecutorStateError as error:
+                        results[config.name] = ExecutionResult(
+                            "ABORTED",
+                            "could not durably create transaction guard before "
+                            f"ifconfig: {error}",
+                            bridge,
+                            "ADD",
+                        )
+                        mark_following_networks_aborted(
+                            configs, config_index + 1, results
+                        )
+                        break
+                    guard_active = True
+
                 if not state_in_progress:
                     try:
                         persist_state(
@@ -2070,8 +2347,8 @@ def apply_networks(
                     except ExecutorStateError as error:
                         results[config.name] = ExecutionResult(
                             "ABORTED",
-                            "could not persist IN_PROGRESS before ifconfig: "
-                            f"{error}",
+                            "could not persist IN_PROGRESS after creating the "
+                            f"transaction guard: {error}",
                             bridge,
                             "ADD",
                         )
@@ -2080,6 +2357,72 @@ def apply_networks(
                         )
                         break
                     state_in_progress = True
+
+                try:
+                    (
+                        final_networks,
+                        final_snapshot,
+                        final_discovery,
+                        final_interface_indices,
+                    ) = read_consistent_planning_state(vm_directories, configs)
+                    final_plan = plan_network(
+                        config,
+                        final_networks,
+                        final_discovery,
+                        final_snapshot,
+                    )
+                    if final_plan.action == "BLOCK":
+                        reason, persisted = inhibit_after_block(
+                            "Planner returned BLOCK during final pre-Apply "
+                            f"revalidation: {final_plan.reason}"
+                        )
+                        state_in_progress = False
+                        results[config.name] = ExecutionResult(
+                            "SKIPPED" if persisted else "ABORTED",
+                            reason,
+                            final_plan.bridge,
+                            "BLOCK",
+                        )
+                        mark_following_networks_aborted(
+                            configs, config_index + 1, results
+                        )
+                        break
+                    if final_plan.action != "ADD" or final_plan.bridge != bridge:
+                        results[config.name] = ExecutionResult(
+                            "ABORTED",
+                            "planner result changed after persistent "
+                            "pre-Apply state: "
+                            f"{final_plan.action} ({final_plan.reason})",
+                            final_plan.bridge,
+                            "ADD",
+                        )
+                        continue
+                    final_fingerprint = execution_fingerprint(
+                        config,
+                        bridge,
+                        final_networks,
+                        final_snapshot,
+                        final_interface_indices,
+                        configs,
+                    )
+                    if final_fingerprint != initial_fingerprint:
+                        results[config.name] = ExecutionResult(
+                            "ABORTED",
+                            "interface or FDB identity changed after "
+                            "persistent pre-Apply state",
+                            bridge,
+                            "ADD",
+                        )
+                        continue
+                except (OSError, ValueError) as error:
+                    results[config.name] = ExecutionResult(
+                        "ABORTED",
+                        f"could not revalidate after persistent pre-Apply "
+                        f"state: {error}",
+                        bridge,
+                        "ADD",
+                    )
+                    continue
 
                 try:
                     command_result = run_ifconfig_addm(bridge, config.interface)
@@ -2200,6 +2543,15 @@ def apply_networks(
 
             if state_in_progress:
                 try:
+                    if read_transaction_guard(
+                        state_directory,
+                        state_parent_directory,
+                        state_owner_uid,
+                        state_owner_gid,
+                    ) is None:
+                        raise ExecutorStateError(
+                            "transaction guard disappeared before finalization"
+                        )
                     persist_state(
                         "READY",
                         "all attempted network changes were verified",
@@ -2229,23 +2581,63 @@ def apply_networks(
                         if results.get(config.name)
                         and results[config.name].status == "APPLIED"
                     ]
-                    if applied_names:
-                        config_name = applied_names[-1]
+                    affected_names = applied_names or [
+                        config.name for config in configs if config.name in results
+                    ]
+                    if affected_names:
+                        config_name = affected_names[-1]
                         previous = results[config_name]
-                        reason = (
-                            "membership was verified, but the final executor "
-                            f"state could not be durably stored: {error}"
-                        )
+                        if previous.status == "APPLIED":
+                            status = "UNVERIFIED"
+                            reason = (
+                                "membership was verified, but the final "
+                                f"executor state could not be durably stored: {error}"
+                            )
+                        else:
+                            status = previous.status
+                            reason = (
+                                f"{previous.reason}; final executor state "
+                                f"could not be durably stored: {error}"
+                            )
                         if inhibition_error is not None:
                             reason += (
                                 "; failed to persist the fallback inhibition: "
                                 f"{inhibition_error}"
                             )
                         results[config_name] = ExecutionResult(
-                            "UNVERIFIED", reason,
+                            status, reason,
                             previous.bridge,
                             previous.plan_action,
+                            f"executor state finalization failed: {error}",
                         )
+                else:
+                    try:
+                        if not _remove_transaction_guard(
+                            state_directory,
+                            state_parent_directory,
+                            state_owner_uid,
+                            state_owner_gid,
+                        ):
+                            raise ExecutorStateError(
+                                "transaction guard disappeared before cleanup"
+                            )
+                    except ExecutorStateError as error:
+                        affected_names = [
+                            config.name
+                            for config in configs
+                            if config.name in results
+                        ]
+                        if affected_names:
+                            config_name = affected_names[-1]
+                            previous = results[config_name]
+                            results[config_name] = ExecutionResult(
+                                previous.status,
+                                previous.reason,
+                                previous.bridge,
+                                previous.plan_action,
+                                f"READY was persisted, but transaction guard "
+                                f"cleanup failed: {error}",
+                            )
     except (LockUnavailable, OSError, ExecutorStateError) as error:
         for config in configs:
             results[config.name] = ExecutionResult("ABORTED", str(error))
@@ -2285,7 +2677,7 @@ def main(argv=None):
     state_action.add_argument(
         "--state-status",
         action="store_true",
-        help="show the root-managed Executor state",
+        help="show the root-managed Executor state and transaction guard",
     )
     state_action.add_argument(
         "--state-init",
@@ -2295,7 +2687,7 @@ def main(argv=None):
     state_action.add_argument(
         "--clear-inhibit",
         metavar="REASON",
-        help="manually clear INHIBITED/IN_PROGRESS state with an audit reason",
+        help="manually clear inhibition and transaction guard with an audit reason",
     )
     args = parser.parse_args(argv)
     if args.state_status or args.state_init or args.clear_inhibit is not None:
@@ -2324,12 +2716,30 @@ def main(argv=None):
                         f"EXECUTOR STATE: {state.status} "
                         f"(updated_at={state.updated_at}; reason={state.reason})"
                     )
+                    try:
+                        guard = read_transaction_guard()
+                    except ExecutorStateError as error:
+                        print(
+                            f"TRANSACTION GUARD: INVALID: {error}",
+                            file=sys.stderr,
+                        )
+                        return 3
+                    if guard is None:
+                        print("TRANSACTION GUARD: ABSENT")
+                    else:
+                        print(
+                            f"TRANSACTION GUARD: PRESENT "
+                            f"(created_at={guard.created_at}; reason={guard.reason})"
+                        )
                 elif args.state_init:
                     initialize_executor_state()
                     print("EXECUTOR STATE: initialized as READY")
                 else:
                     clear_executor_inhibition(args.clear_inhibit)
-                    print("EXECUTOR STATE: inhibition cleared to READY")
+                    print(
+                        "EXECUTOR STATE: inhibition and transaction guard "
+                        "cleared to READY"
+                    )
         except (LockUnavailable, OSError, ValueError, ExecutorStateError) as error:
             print(f"EXECUTOR STATE: BLOCKED: {error}", file=sys.stderr)
             return 3

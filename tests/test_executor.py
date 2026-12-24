@@ -175,7 +175,9 @@ class ExecutorTests(unittest.TestCase):
 
     def test_add_plan_runs_addm_and_verifies_applied_state(self):
         state = make_state()
-        result, run_addm = self.apply_with([state, state, make_state(members={"vmenet0", "vlan2"})])
+        result, run_addm = self.apply_with(
+            [state, state, state, make_state(members={"vmenet0", "vlan2"})]
+        )
 
         self.assertEqual(result.status, "APPLIED")
         run_addm.assert_called_once_with("bridge100", "vlan2")
@@ -283,7 +285,12 @@ class ExecutorTests(unittest.TestCase):
 
     def test_fdb_expiry_change_does_not_abort(self):
         result, run_addm = self.apply_with(
-            [make_state(expires=300), make_state(expires=299), make_state(members={"vmenet0", "vlan2"})]
+            [
+                make_state(expires=300),
+                make_state(expires=299),
+                make_state(expires=298),
+                make_state(members={"vmenet0", "vlan2"}),
+            ]
         )
 
         self.assertEqual(result.status, "APPLIED")
@@ -306,7 +313,7 @@ class ExecutorTests(unittest.TestCase):
             args=[], returncode=1, stdout="", stderr="operation failed"
         )
         result, run_addm = self.apply_with(
-            [make_state(), make_state()], command_result=failed
+            [make_state(), make_state(), make_state()], command_result=failed
         )
 
         self.assertEqual(result.status, "FAILED")
@@ -315,7 +322,7 @@ class ExecutorTests(unittest.TestCase):
 
     def test_ifconfig_execution_error_returns_failed(self):
         result, run_addm = self.apply_with(
-            [make_state(), make_state()],
+            [make_state(), make_state(), make_state()],
             command_error=OSError("ifconfig unavailable"),
         )
 
@@ -337,7 +344,7 @@ class ExecutorTests(unittest.TestCase):
 
     def test_command_timeout_returns_unverified_without_retry(self):
         result, run_addm = self.apply_with(
-            [make_state(), make_state()],
+            [make_state(), make_state(), make_state()],
             command_error=subprocess.TimeoutExpired("ifconfig", 5),
         )
 
@@ -346,7 +353,7 @@ class ExecutorTests(unittest.TestCase):
 
     def test_membership_mismatch_after_success_returns_unverified(self):
         result, run_addm = self.apply_with(
-            [make_state(), make_state(), make_state()]
+            [make_state(), make_state(), make_state(), make_state()]
         )
 
         self.assertEqual(result.status, "UNVERIFIED")
@@ -361,7 +368,7 @@ class ExecutorTests(unittest.TestCase):
             "en7",
             30,
         )
-        states = [make_state(), make_state(), make_state()]
+        states = [make_state(), make_state(), make_state(), make_state()]
         state_reads = [(*state, VALID_INDICES) for state in states]
         with tempfile.TemporaryDirectory() as temp_dir:
             temp_path = Path(temp_dir)
@@ -392,7 +399,7 @@ class ExecutorTests(unittest.TestCase):
         self.assertEqual(results[CONFIG.name].status, "UNVERIFIED")
         self.assertEqual(results[second_config.name].status, "ABORTED")
         self.assertIn("previous network", results[second_config.name].reason)
-        self.assertEqual(read_state.call_count, 3)
+        self.assertEqual(read_state.call_count, 4)
         run_addm.assert_called_once_with("bridge100", "vlan2")
 
     def test_post_execution_ifindex_change_is_unverified(self):
@@ -408,9 +415,15 @@ class ExecutorTests(unittest.TestCase):
                     [
                         make_state(),
                         make_state(),
+                        make_state(),
                         make_state(members={"vmenet0", "vlan2"}),
                     ],
-                    indices=[VALID_INDICES, VALID_INDICES, changed],
+                    indices=[
+                        VALID_INDICES,
+                        VALID_INDICES,
+                        VALID_INDICES,
+                        changed,
+                    ],
                 )
 
                 self.assertEqual(result.status, "UNVERIFIED")
@@ -429,8 +442,13 @@ class ExecutorTests(unittest.TestCase):
         )
         post_indices = dict(VALID_INDICES, bridge101=101, vmenet1=51)
         result, run_addm = self.apply_with(
-            [make_state(), make_state(), post_state],
-            indices=[VALID_INDICES, VALID_INDICES, post_indices],
+            [make_state(), make_state(), make_state(), post_state],
+            indices=[
+                VALID_INDICES,
+                VALID_INDICES,
+                VALID_INDICES,
+                post_indices,
+            ],
         )
 
         self.assertEqual(result.status, "UNVERIFIED")

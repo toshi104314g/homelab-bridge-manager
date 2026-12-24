@@ -3,6 +3,7 @@ import importlib.util
 import io
 import json
 import os
+import stat
 import subprocess
 import tempfile
 import unittest
@@ -53,6 +54,7 @@ class ExecutorPersistentStateTests(unittest.TestCase):
         self.parent_directory = Path(self.temporary_directory.name)
         self.state_directory = self.parent_directory / "state"
         self.state_file = self.state_directory / MODULE.EXECUTOR_STATE_PATH.name
+        self.guard_file = self.state_directory / MODULE.TRANSACTION_GUARD_PATH.name
         self.lock_path = self.parent_directory / "manager.lock"
         self.owner_uid = os.geteuid()
         self.owner_gid = os.getegid()
@@ -67,6 +69,23 @@ class ExecutorPersistentStateTests(unittest.TestCase):
 
     def read_state(self):
         return MODULE.read_executor_state(
+            self.state_directory,
+            self.parent_directory,
+            self.owner_uid,
+            self.owner_gid,
+        )
+
+    def read_guard(self):
+        return MODULE.read_transaction_guard(
+            self.state_directory,
+            self.parent_directory,
+            self.owner_uid,
+            self.owner_gid,
+        )
+
+    def create_guard(self, reason="test transaction"):
+        MODULE._persist_transaction_guard(
+            MODULE._make_transaction_guard(reason),
             self.state_directory,
             self.parent_directory,
             self.owner_uid,
@@ -143,9 +162,102 @@ class ExecutorPersistentStateTests(unittest.TestCase):
         with self.assertRaisesRegex(MODULE.ExecutorStateError, "already exists"):
             self.initialize()
 
+    def test_ready_state_with_transaction_guard_refuses_apply_before_discovery(self):
+        self.initialize()
+        self.create_guard("previous transaction requires review")
+
+        with patch.object(
+            MODULE, "read_consistent_planning_state"
+        ) as read_planning_state, patch.object(
+            MODULE, "run_ifconfig_addm"
+        ) as run_addm:
+            results = MODULE.apply_networks(
+                [CONFIG],
+                [],
+                self.lock_path,
+                self.state_directory,
+                self.parent_directory,
+                self.owner_uid,
+                self.owner_gid,
+            )
+
+        self.assertEqual(results[CONFIG.name].status, "ABORTED")
+        self.assertIn("transaction guard is present", results[CONFIG.name].reason)
+        read_planning_state.assert_not_called()
+        run_addm.assert_not_called()
+
+    def test_malformed_transaction_guard_fails_closed(self):
+        self.initialize()
+        self.guard_file.write_text("{bad json", encoding="utf-8")
+        self.guard_file.chmod(0o600)
+        with patch.object(
+            MODULE, "read_consistent_planning_state"
+        ) as read_planning_state, patch.object(
+            MODULE, "run_ifconfig_addm"
+        ) as run_addm:
+            results = MODULE.apply_networks(
+                [CONFIG],
+                [],
+                self.lock_path,
+                self.state_directory,
+                self.parent_directory,
+                self.owner_uid,
+                self.owner_gid,
+            )
+
+        self.assertEqual(results[CONFIG.name].status, "ABORTED")
+        read_planning_state.assert_not_called()
+        run_addm.assert_not_called()
+        output = io.StringIO()
+        errors = io.StringIO()
+        with contextlib.redirect_stdout(output), contextlib.redirect_stderr(errors):
+            status_result = self.apply_main_with_test_paths(["--state-status"])
+        self.assertEqual(status_result, 3)
+        self.assertIn("TRANSACTION GUARD: INVALID", errors.getvalue())
+
+    def test_transaction_guard_reader_validates_owner_mode_and_symlinks(self):
+        self.initialize()
+        self.create_guard()
+        with self.assertRaisesRegex(MODULE.ExecutorStateError, "owned by UID"):
+            MODULE.read_transaction_guard(
+                self.state_directory,
+                self.parent_directory,
+                self.owner_uid + 1,
+                self.owner_gid,
+            )
+
+        self.guard_file.chmod(0o640)
+        with self.assertRaisesRegex(MODULE.ExecutorStateError, "mode must be 0600"):
+            self.read_guard()
+        self.guard_file.unlink()
+        target = self.parent_directory / "outside-guard.json"
+        target.write_text("{}", encoding="utf-8")
+        self.guard_file.symlink_to(target)
+        with self.assertRaises(MODULE.ExecutorStateError):
+            self.read_guard()
+
+    def test_state_init_cannot_bypass_existing_transaction_guard(self):
+        directory_descriptor = MODULE._open_executor_state_directory(
+            self.state_directory,
+            self.parent_directory,
+            True,
+            self.owner_uid,
+            self.owner_gid,
+        )
+        os.close(directory_descriptor)
+        self.create_guard()
+
+        with self.assertRaisesRegex(
+            MODULE.ExecutorStateError, "cannot bypass"
+        ):
+            self.initialize()
+        self.assertFalse(self.state_file.exists())
+        self.assertIsNotNone(self.read_guard())
+
     def test_ready_apply_persists_in_progress_before_ifconfig_then_ready(self):
         self.initialize()
         states = [
+            make_state(),
             make_state(),
             make_state(),
             make_state(members={"vmenet0", "vlan2"}),
@@ -154,6 +266,11 @@ class ExecutorPersistentStateTests(unittest.TestCase):
 
         def verify_in_progress(bridge, interface):
             self.assertEqual(self.read_state().status, "IN_PROGRESS")
+            self.assertIsNotNone(self.read_guard())
+            guard_metadata = self.guard_file.stat()
+            self.assertEqual(guard_metadata.st_uid, self.owner_uid)
+            self.assertEqual(guard_metadata.st_gid, self.owner_gid)
+            self.assertEqual(guard_metadata.st_mode & 0o777, 0o600)
             return subprocess.CompletedProcess(
                 args=[], returncode=0, stdout="", stderr=""
             )
@@ -178,6 +295,68 @@ class ExecutorPersistentStateTests(unittest.TestCase):
         final_state = self.read_state()
         self.assertEqual(final_state.status, "READY")
         self.assertIn("verified", final_state.reason)
+        self.assertIsNone(self.read_guard())
+
+    def test_final_revalidation_observes_durable_guard_and_in_progress(self):
+        self.initialize()
+        states = [
+            make_state(),
+            make_state(),
+            make_state(),
+            make_state(members={"vmenet0", "vlan2"}),
+        ]
+        state_reads = [(*state, VALID_INDICES) for state in states]
+        read_count = 0
+
+        def verify_final_read(vm_directories, configs):
+            nonlocal read_count
+            read_count += 1
+            if read_count == 3:
+                self.assertEqual(self.read_state().status, "IN_PROGRESS")
+                self.assertIsNotNone(self.read_guard())
+            return state_reads[read_count - 1]
+
+        with patch.object(
+            MODULE,
+            "read_consistent_planning_state",
+            side_effect=verify_final_read,
+        ), patch.object(
+            MODULE,
+            "run_ifconfig_addm",
+            return_value=subprocess.CompletedProcess(
+                args=[], returncode=0, stdout="", stderr=""
+            ),
+        ) as run_addm:
+            results = MODULE.apply_networks(
+                [CONFIG],
+                [self.parent_directory],
+                self.lock_path,
+                self.state_directory,
+                self.parent_directory,
+                self.owner_uid,
+                self.owner_gid,
+            )
+
+        self.assertEqual(read_count, 4)
+        self.assertEqual(results[CONFIG.name].status, "APPLIED")
+        run_addm.assert_called_once_with("bridge100", "vlan2")
+        self.assertIsNone(self.read_guard())
+
+    def test_final_revalidation_change_prevents_ifconfig(self):
+        self.initialize()
+        result, run_addm = self.apply_with(
+            [
+                make_state(),
+                make_state(),
+                make_state(fdb_entries=[]),
+            ]
+        )
+
+        self.assertEqual(result.status, "ABORTED")
+        self.assertIn("after persistent pre-Apply state", result.reason)
+        run_addm.assert_not_called()
+        self.assertEqual(self.read_state().status, "READY")
+        self.assertIsNone(self.read_guard())
 
     def test_wait_and_noop_leave_state_file_unchanged(self):
         for plan_state in (
@@ -300,11 +479,12 @@ class ExecutorPersistentStateTests(unittest.TestCase):
             )
 
         self.assertEqual(results[CONFIG.name].status, "ABORTED")
-        self.assertIn("IN_PROGRESS", results[CONFIG.name].reason)
+        self.assertIn("transaction guard", results[CONFIG.name].reason)
         self.assertEqual(self.read_state().status, "READY")
+        self.assertIsNone(self.read_guard())
         run_addm.assert_not_called()
 
-    def test_directory_fsync_failure_after_rename_still_prevents_addm(self):
+    def test_guard_directory_fsync_failure_still_prevents_addm(self):
         self.initialize()
         states = [make_state(), make_state()]
         state_reads = [(*state, VALID_INDICES) for state in states]
@@ -333,13 +513,49 @@ class ExecutorPersistentStateTests(unittest.TestCase):
             )
 
         self.assertEqual(results[CONFIG.name].status, "ABORTED")
+        self.assertEqual(self.read_state().status, "READY")
+        self.assertIsNotNone(self.read_guard())
+        run_addm.assert_not_called()
+
+    def test_in_progress_persistence_failure_leaves_guard_and_prevents_addm(self):
+        self.initialize()
+        state_reads = [(*make_state(), VALID_INDICES) for _ in range(2)]
+        real_fsync = os.fsync
+        directory_syncs = 0
+
+        def fail_in_progress_directory_sync(descriptor):
+            nonlocal directory_syncs
+            if stat.S_ISDIR(os.fstat(descriptor).st_mode):
+                directory_syncs += 1
+                if directory_syncs == 2:
+                    raise OSError("simulated IN_PROGRESS directory fsync failure")
+            return real_fsync(descriptor)
+
+        with patch.object(
+            MODULE, "read_consistent_planning_state", side_effect=state_reads
+        ), patch.object(
+            MODULE.os, "fsync", side_effect=fail_in_progress_directory_sync
+        ), patch.object(MODULE, "run_ifconfig_addm") as run_addm:
+            results = MODULE.apply_networks(
+                [CONFIG],
+                [self.parent_directory],
+                self.lock_path,
+                self.state_directory,
+                self.parent_directory,
+                self.owner_uid,
+                self.owner_gid,
+            )
+
+        self.assertEqual(results[CONFIG.name].status, "ABORTED")
+        self.assertIn("IN_PROGRESS", results[CONFIG.name].reason)
         self.assertEqual(self.read_state().status, "IN_PROGRESS")
+        self.assertIsNotNone(self.read_guard())
         run_addm.assert_not_called()
 
     def test_timeout_inhibits_and_next_invocation_is_refused(self):
         self.initialize()
         result, run_addm = self.apply_with(
-            [make_state(), make_state()],
+            [make_state(), make_state(), make_state()],
             command_error=subprocess.TimeoutExpired("ifconfig", 5),
         )
 
@@ -371,7 +587,7 @@ class ExecutorPersistentStateTests(unittest.TestCase):
             args=[], returncode=1, stdout="", stderr="simulated ifconfig failure"
         )
         result, run_addm = self.apply_with(
-            [make_state(), make_state()], command_result=failed
+            [make_state(), make_state(), make_state()], command_result=failed
         )
 
         self.assertEqual(result.status, "FAILED")
@@ -382,7 +598,7 @@ class ExecutorPersistentStateTests(unittest.TestCase):
     def test_post_execution_verification_failure_inhibits(self):
         self.initialize()
         result, run_addm = self.apply_with(
-            [make_state(), make_state(), make_state()]
+            [make_state(), make_state(), make_state(), make_state()]
         )
 
         self.assertEqual(result.status, "UNVERIFIED")
@@ -392,6 +608,7 @@ class ExecutorPersistentStateTests(unittest.TestCase):
     def test_failed_ready_transition_falls_back_to_inhibited(self):
         self.initialize()
         states = [
+            make_state(),
             make_state(),
             make_state(),
             make_state(members={"vmenet0", "vlan2"}),
@@ -431,6 +648,99 @@ class ExecutorPersistentStateTests(unittest.TestCase):
         self.assertEqual(results[CONFIG.name].status, "UNVERIFIED")
         self.assertEqual(self.read_state().status, "INHIBITED")
         self.assertIn("READY persistence failure", results[CONFIG.name].reason)
+        run_addm.assert_called_once()
+
+    def test_ready_and_inhibited_persistence_failures_keep_guard_fail_closed(self):
+        self.initialize()
+        states = [
+            make_state(),
+            make_state(),
+            make_state(),
+            make_state(members={"vmenet0", "vlan2"}),
+        ]
+        state_reads = [(*state, VALID_INDICES) for state in states]
+        real_fsync = os.fsync
+        file_syncs = 0
+        directory_syncs = 0
+
+        def fail_finalization_and_fallback_syncs(descriptor):
+            nonlocal file_syncs, directory_syncs
+            if stat.S_ISDIR(os.fstat(descriptor).st_mode):
+                directory_syncs += 1
+                if directory_syncs == 3:
+                    raise OSError("simulated READY directory fsync failure")
+            else:
+                file_syncs += 1
+                if file_syncs == 4:
+                    raise OSError("simulated INHIBITED file fsync failure")
+            return real_fsync(descriptor)
+
+        with patch.object(
+            MODULE, "read_consistent_planning_state", side_effect=state_reads
+        ), patch.object(
+            MODULE.os, "fsync", side_effect=fail_finalization_and_fallback_syncs
+        ), patch.object(
+            MODULE,
+            "run_ifconfig_addm",
+            return_value=subprocess.CompletedProcess(
+                args=[], returncode=0, stdout="", stderr=""
+            ),
+        ) as run_addm:
+            results = MODULE.apply_networks(
+                [CONFIG],
+                [self.parent_directory],
+                self.lock_path,
+                self.state_directory,
+                self.parent_directory,
+                self.owner_uid,
+                self.owner_gid,
+            )
+
+        result = results[CONFIG.name]
+        self.assertEqual(result.status, "UNVERIFIED")
+        self.assertIn("fallback inhibition", result.reason)
+        self.assertEqual(self.read_state().status, "READY")
+        self.assertIsNotNone(self.read_guard())
+        run_addm.assert_called_once()
+
+        with patch.object(
+            MODULE, "read_consistent_planning_state"
+        ) as read_planning_state, patch.object(
+            MODULE, "run_ifconfig_addm"
+        ) as next_run_addm:
+            next_results = MODULE.apply_networks(
+                [CONFIG],
+                [],
+                self.lock_path,
+                self.state_directory,
+                self.parent_directory,
+                self.owner_uid,
+                self.owner_gid,
+            )
+        self.assertEqual(next_results[CONFIG.name].status, "ABORTED")
+        read_planning_state.assert_not_called()
+        next_run_addm.assert_not_called()
+
+    def test_guard_cleanup_failure_is_reported_separately_and_blocks_next_apply(self):
+        self.initialize()
+        states = [
+            make_state(),
+            make_state(),
+            make_state(),
+            make_state(members={"vmenet0", "vlan2"}),
+        ]
+        with patch.object(
+            MODULE,
+            "_remove_transaction_guard",
+            side_effect=MODULE.ExecutorStateError("simulated guard fsync failure"),
+        ):
+            result, run_addm = self.apply_with(states)
+
+        self.assertEqual(result.status, "APPLIED")
+        self.assertIn("guard cleanup failed", result.state_error)
+        self.assertEqual(MODULE.apply_exit_code({CONFIG.name: result}), 1)
+        self.assertEqual(self.read_state().status, "READY")
+        self.assertIsNotNone(self.read_guard())
         run_addm.assert_called_once()
 
     def test_state_file_missing_corrupt_symlink_or_bad_mode_blocks_apply(self):
@@ -533,6 +843,7 @@ class ExecutorPersistentStateTests(unittest.TestCase):
             self.owner_gid,
             expected_current_status="READY",
         )
+        self.create_guard("simulated failure")
         with self.assertRaisesRegex(MODULE.ExecutorStateError, "reason"):
             MODULE.clear_executor_inhibition(
                 "", self.state_directory, self.parent_directory,
@@ -549,6 +860,7 @@ class ExecutorPersistentStateTests(unittest.TestCase):
         state = self.read_state()
         self.assertEqual(state.status, "READY")
         self.assertIn("verified bridge membership", state.reason)
+        self.assertIsNone(self.read_guard())
 
     def test_status_command_does_not_initialize_missing_state(self):
         output = io.StringIO()
@@ -570,6 +882,7 @@ class ExecutorPersistentStateTests(unittest.TestCase):
                 self.apply_main_with_test_paths(["--state-status"]), 0
             )
         self.assertIn("READY", status_output.getvalue())
+        self.assertIn("TRANSACTION GUARD: ABSENT", status_output.getvalue())
 
         MODULE._persist_executor_state(
             MODULE._make_executor_state("INHIBITED", "test inhibition"),
@@ -579,6 +892,13 @@ class ExecutorPersistentStateTests(unittest.TestCase):
             self.owner_gid,
             expected_current_status="READY",
         )
+        self.create_guard("awaiting administrator review")
+        status_output = io.StringIO()
+        with contextlib.redirect_stdout(status_output):
+            self.assertEqual(
+                self.apply_main_with_test_paths(["--state-status"]), 0
+            )
+        self.assertIn("TRANSACTION GUARD: PRESENT", status_output.getvalue())
         self.assertEqual(
             self.apply_main_with_test_paths(
                 ["--clear-inhibit", "manual inspection completed"]

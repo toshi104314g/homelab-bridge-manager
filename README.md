@@ -81,7 +81,7 @@ Use Python isolated mode (`-I`) for root execution to ignore `PYTHONPATH`, Pytho
 
 The VM `.utm/config.plist` files normally remain owned and writable by the logged-in user; their HostNetUuid and MAC data is therefore an operator-controlled trust input, not authenticated identity. FDB learning is also unauthenticated and MACs can be spoofed. A live FDB entry and ifindex revalidation reduce mistakes but do not establish trust against hostile guests/users or eliminate kernel-state races. Use `--apply` only when the UTM configurations and VMs are trusted. The LaunchDaemon template below is dry-run-only and is not installed or bootstrapped by this project.
 
-## Persistent Executor inhibition (Phase 7B.1)
+## Persistent Executor inhibition and transaction guard (Phase 7B.1A)
 
 Apply requires an explicitly initialized, root-controlled state file:
 
@@ -89,8 +89,11 @@ Apply requires an explicitly initialized, root-controlled state file:
 | --- | --- | --- |
 | `/Library/HomelabBridgeManager/state/` | `root:wheel` | `700` |
 | `state/executor-state.json` | `root:wheel` | `600` |
+| `state/transaction-guard.json` | `root:wheel` | `600` when present |
 
-The state document has schema version 1 and one of three statuses: `READY`, `IN_PROGRESS`, or `INHIBITED`. The manager never creates a missing state file as part of Apply. Initialize it once, explicitly, as an administrator:
+The executor state document has schema version 1 and one of three statuses: `READY`, `IN_PROGRESS`, or `INHIBITED`. Apply is allowed only when the validated state is `READY` and the transaction guard is absent. The manager never creates a missing state file as part of Apply. Initialize it once, explicitly, as an administrator:
+
+The guard, when present, is a root-owned schema-version-1 JSON record containing `created_at` (UTC) and a bounded audit reason. Its existence blocks Apply even when the executor state currently reads `READY`.
 
 ```sh
 sudo /usr/bin/python3 -I \
@@ -98,23 +101,38 @@ sudo /usr/bin/python3 -I \
   --state-init
 ```
 
-`--state-init` creates only the state directory and initial `READY` file; it refuses to replace an existing state. `--state-status` reports the validated current status. Both, like `--clear-inhibit`, require root and share the nonblocking Apply lock.
+`--state-init` creates only the state directory and initial `READY` file; it refuses to replace an existing state and cannot bypass a present or malformed transaction guard. `--state-status` reports the validated executor state and whether a valid transaction guard is present. Both, like `--clear-inhibit`, require root and share the nonblocking Apply lock.
 
-For an `ADD`, Apply first revalidates the plan, then atomically persists `IN_PROGRESS` (fsyncing the temporary file and state directory) before invoking `ifconfig`. Only after post-Apply verification succeeds is the state returned to `READY`. A timeout, failed command, `UNVERIFIED` result, or planner `BLOCK` persists `INHIBITED`; if the process exits or the Mac restarts before a final transition, `IN_PROGRESS` remains and blocks the next Apply. A failure to persist `IN_PROGRESS` prevents `ifconfig` from running. Missing, malformed, symlinked, incorrectly owned, or incorrectly permissioned state is fail-closed. `WAIT`, `NOOP`, and pre-change `ABORTED` results do not modify the state file. Dry Run does not read or write it.
+For an `ADD`, Apply revalidates the plan, durably creates the transaction guard, and then atomically persists `IN_PROGRESS`; both writes fsync their temporary file and the state directory. It performs a final discovery and identity revalidation after these durable writes and immediately before invoking `ifconfig`. If guard creation or `IN_PROGRESS` persistence fails, `ifconfig` is not run. Only after post-Apply verification succeeds does the manager persist `READY` and then remove and fsync the guard. If finalization or guard cleanup reports an error, the result reports that persistence error separately; any guard that remains blocks subsequent Apply.
 
-An administrator must inspect the real bridge membership, VLAN parent/tag, and learned FDB state before clearing an inhibition. For example, inspect the relevant `bridgeN`, `vlanN`, and `ifconfig bridgeN addr`, and confirm the current Dry Run plan. Then provide a non-empty audit reason:
+A timeout, failed command, `UNVERIFIED` result, final revalidation `BLOCK`, or process exit during a transaction leaves the guard in place; the manager also attempts to persist `INHIBITED` for detected failures. If the process exits or the Mac restarts before finalization, the guard and/or `IN_PROGRESS` state blocks the next Apply. Missing, malformed, symlinked, incorrectly owned, or incorrectly permissioned state or guard is fail-closed. `WAIT`, `NOOP`, and pre-change `ABORTED` results do not create or alter the guard or state file. Dry Run does not read or write them.
+
+The guard must be durably created before any network mutation; this does not guarantee recovery if the storage itself becomes unwritable or loses previously acknowledged writes. Do not treat a persistence error as proof that the state was durably recorded.
+
+Before clearing an inhibition or guard, an administrator must inspect the actual bridge membership, VLAN parent/tag, and learned FDB state, and confirm the current Dry Run plan. For example:
 
 ```sh
 sudo /usr/bin/python3 -I \
   /Library/HomelabBridgeManager/homelab-bridge-manager.py \
   --state-status
 
+ifconfig bridgeN
+ifconfig vlanN
+ifconfig bridgeN addr
+
+# Confirm the current plan in a separate Dry Run before clearing.
+sudo /usr/bin/python3 -I \
+  /Library/HomelabBridgeManager/homelab-bridge-manager.py \
+  --inventory-policy /Library/HomelabBridgeManager/inventory-policy.json \
+  --config /Library/HomelabBridgeManager/networks.json \
+  --dry-run
+
 sudo /usr/bin/python3 -I \
   /Library/HomelabBridgeManager/homelab-bridge-manager.py \
   --clear-inhibit "Verified bridge membership and VLAN state manually"
 ```
 
-Clearing is permitted only from `INHIBITED` or `IN_PROGRESS` and records the supplied reason in the new `READY` state. The LaunchDaemon must never invoke `--state-init` or `--clear-inhibit`; its template remains Dry Run-only. Phase 7B.1 does not deploy the state file or enable Apply on the real Mac.
+`--clear-inhibit` requires a non-empty audit reason. It records that reason in a new `READY` state and removes a present guard; guard removal is fsynced. It is also the only supported CLI path for clearing a guard when the state already reads `READY`. If the guard is malformed or cannot be removed durably, Apply remains blocked or the command reports the cleanup error; do not retry Apply or manually delete state files as a workaround. Resolve any invalid file type or storage error through an administrator-reviewed recovery. The LaunchDaemon must never invoke `--state-init` or `--clear-inhibit`; its template remains Dry Run-only. Phase 7B.1A does not deploy the state files or enable Apply on the real Mac.
 
 ## LaunchDaemon dry-run integration (Phase 7A)
 
