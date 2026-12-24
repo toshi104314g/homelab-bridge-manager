@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>com.toshi104314g.homelab-bridge-manager.inventory</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>/usr/bin/python3</string>
+		<string>-I</string>
+		<string>/Library/HomelabBridgeManager/utm-inventory-collector.py</string>
+		<string>--vm-dir</string>
+		<string>/Users/REPLACE_WITH_UTM_USER/Library/Containers/com.utmapp.UTM/Data/Documents</string>
+		<string>--output</string>
+		<string>/Users/REPLACE_WITH_UTM_USER/Library/Application Support/HomelabBridgeManager/utm-inventory.json</string>
+	</array>
+	<key>StartInterval</key>
+	<integer>15</integer>
+	<key>RunAtLoad</key>
+	<true/>
+	<key>KeepAlive</key>
+	<false/>
+	<key>StandardOutPath</key>
+	<string>/Users/REPLACE_WITH_UTM_USER/Library/Logs/HomelabBridgeManager/inventory.stdout.log</string>
+	<key>StandardErrorPath</key>
+	<string>/Users/REPLACE_WITH_UTM_USER/Library/Logs/HomelabBridgeManager/inventory.stderr.log</string>
+</dict>
+</plist>
