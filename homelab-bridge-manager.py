@@ -4,6 +4,7 @@
 import argparse
 import contextlib
 import datetime
+import errno
 import fcntl
 import json
 import os
@@ -22,10 +23,14 @@ from typing import Dict, List, Optional, Set
 DEFAULT_UTM_DOCUMENTS = (
     Path.home() / "Library/Containers/com.utmapp.UTM/Data/Documents"
 )
-HOMELAB_MANAGER_DIRECTORY = Path("/Library/HomelabBridgeManager")
+ROOT_INSTALL_MANAGER_DIRECTORY = Path("/Library/HomelabBridgeManager")
+HOMELAB_MANAGER_DIRECTORY = ROOT_INSTALL_MANAGER_DIRECTORY
 INVENTORY_POLICY_PATH = HOMELAB_MANAGER_DIRECTORY / "inventory-policy.json"
 INVENTORY_DIRECTORY = HOMELAB_MANAGER_DIRECTORY / "inbox"
 INVENTORY_PATH = INVENTORY_DIRECTORY / "utm-inventory.json"
+EXECUTOR_STATE_DIRECTORY = HOMELAB_MANAGER_DIRECTORY / "state"
+EXECUTOR_STATE_PATH = EXECUTOR_STATE_DIRECTORY / "executor-state.json"
+EXECUTOR_STATE_MAX_BYTES = 16 * 1024
 DEFAULT_APPLY_LOCK = Path("/var/run/homelab-bridge-manager.lock")
 IFCONFIG_TIMEOUT_SECONDS = 10
 APPLY_TIMEOUT_SECONDS = 5
@@ -135,6 +140,17 @@ class ExecutionResult:
 
 class LockUnavailable(Exception):
     pass
+
+
+class ExecutorStateError(Exception):
+    pass
+
+
+@dataclass(frozen=True)
+class ExecutorState:
+    status: str
+    updated_at: str
+    reason: str
 
 
 @dataclass(frozen=True)
@@ -1323,7 +1339,8 @@ def verify_post_execution_fingerprint(before, after, config):
 
 
 @contextlib.contextmanager
-def exclusive_apply_lock(lock_path=DEFAULT_APPLY_LOCK):
+def exclusive_apply_lock(lock_path=None):
+    lock_path = lock_path or DEFAULT_APPLY_LOCK
     descriptor = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
     locked = False
     try:
@@ -1350,23 +1367,615 @@ def run_ifconfig_addm(bridge, interface):
     )
 
 
+def _state_directory_flags():
+    required = ("O_DIRECTORY", "O_NOFOLLOW")
+    if any(not hasattr(os, flag) for flag in required):
+        raise ExecutorStateError(
+            "platform does not support safe executor-state directory opening"
+        )
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    if hasattr(os, "O_CLOEXEC"):
+        flags |= os.O_CLOEXEC
+    return flags
+
+
+def _state_file_flags():
+    if not hasattr(os, "O_NOFOLLOW") or not hasattr(os, "O_NONBLOCK"):
+        raise ExecutorStateError(
+            "platform does not support safe executor-state file opening"
+        )
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+    if hasattr(os, "O_CLOEXEC"):
+        flags |= os.O_CLOEXEC
+    return flags
+
+
+def _validate_state_directory_fd(
+    descriptor, description, expected_uid, expected_gid, expected_mode
+):
+    metadata = os.fstat(descriptor)
+    if not stat.S_ISDIR(metadata.st_mode):
+        raise ExecutorStateError(f"{description} must be a directory")
+    if metadata.st_uid != expected_uid or metadata.st_gid != expected_gid:
+        raise ExecutorStateError(
+            f"{description} must be owned by UID {expected_uid}, "
+            f"GID {expected_gid}"
+        )
+    if stat.S_IMODE(metadata.st_mode) != expected_mode:
+        raise ExecutorStateError(
+            f"{description} mode must be {expected_mode:04o}"
+        )
+
+
+def _open_executor_state_directory(
+    state_directory,
+    parent_directory,
+    create,
+    expected_uid,
+    expected_gid,
+):
+    state_directory = Path(os.path.abspath(os.fspath(state_directory)))
+    parent_directory = Path(os.path.abspath(os.fspath(parent_directory)))
+    if state_directory.parent != parent_directory:
+        raise ExecutorStateError(
+            "executor state directory must be directly under its trusted parent"
+        )
+
+    parent_paths = (
+        (parent_directory, *parent_directory.parents)
+        if parent_directory == ROOT_INSTALL_MANAGER_DIRECTORY
+        else (parent_directory,)
+    )
+    for candidate in parent_paths:
+        try:
+            metadata = candidate.lstat()
+        except OSError as error:
+            raise ExecutorStateError(
+                f"could not validate executor state parent: {error}"
+            ) from error
+        if stat.S_ISLNK(metadata.st_mode) or not stat.S_ISDIR(metadata.st_mode):
+            raise ExecutorStateError(
+                f"executor state parent must not contain symlinks: {candidate}"
+            )
+        if metadata.st_uid != expected_uid or metadata.st_gid != expected_gid:
+            raise ExecutorStateError(
+                f"executor state parent must be owned by UID {expected_uid}, "
+                f"GID {expected_gid}: {candidate}"
+            )
+        if metadata.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
+            raise ExecutorStateError(
+                f"executor state parent must not be group/world writable: "
+                f"{candidate}"
+            )
+        if candidate == ROOT_INSTALL_MANAGER_DIRECTORY and (
+            stat.S_IMODE(metadata.st_mode) != 0o755
+        ):
+            raise ExecutorStateError(
+                f"manager directory mode must be 0755: {candidate}"
+            )
+
+    parent_descriptor = -1
+    state_descriptor = -1
+    try:
+        parent_descriptor = os.open(
+            os.fspath(parent_directory), _state_directory_flags()
+        )
+        parent_metadata = os.fstat(parent_descriptor)
+        if (
+            not stat.S_ISDIR(parent_metadata.st_mode)
+            or parent_metadata.st_uid != expected_uid
+            or parent_metadata.st_gid != expected_gid
+            or parent_metadata.st_mode & (stat.S_IWGRP | stat.S_IWOTH)
+        ):
+            raise ExecutorStateError("trusted executor state parent changed")
+
+        created = False
+        if create:
+            try:
+                os.mkdir(state_directory.name, 0o700, dir_fd=parent_descriptor)
+            except FileExistsError:
+                pass
+            else:
+                created = True
+
+        try:
+            state_descriptor = os.open(
+                state_directory.name,
+                _state_directory_flags(),
+                dir_fd=parent_descriptor,
+            )
+        except OSError as error:
+            if error.errno == errno.ENOENT:
+                raise ExecutorStateError(
+                    "executor state directory is missing; run --state-init"
+                ) from error
+            raise ExecutorStateError(
+                f"could not safely open executor state directory: {error}"
+            ) from error
+
+        if created:
+            if os.geteuid() == ROOT_UID:
+                os.fchown(state_descriptor, expected_uid, expected_gid)
+            os.fchmod(state_descriptor, 0o700)
+            os.fsync(parent_descriptor)
+        _validate_state_directory_fd(
+            state_descriptor,
+            "executor state directory",
+            expected_uid,
+            expected_gid,
+            0o700,
+        )
+        return state_descriptor
+    except ExecutorStateError:
+        if state_descriptor >= 0:
+            os.close(state_descriptor)
+        raise
+    except OSError as error:
+        if state_descriptor >= 0:
+            os.close(state_descriptor)
+        raise ExecutorStateError(
+            f"could not open executor state directory: {error}"
+        ) from error
+    finally:
+        if parent_descriptor >= 0:
+            os.close(parent_descriptor)
+
+
+def _read_executor_state_at(
+    directory_descriptor, expected_uid, expected_gid
+):
+    filename = EXECUTOR_STATE_PATH.name
+    try:
+        descriptor = os.open(
+            filename, _state_file_flags(), dir_fd=directory_descriptor
+        )
+    except FileNotFoundError as error:
+        raise ExecutorStateError(
+            "executor state file is missing; run --state-init"
+        ) from error
+    except OSError as error:
+        raise ExecutorStateError(
+            f"could not safely open executor state file: {error}"
+        ) from error
+
+    try:
+        metadata = os.fstat(descriptor)
+        if not stat.S_ISREG(metadata.st_mode):
+            raise ExecutorStateError("executor state file must be regular")
+        if metadata.st_uid != expected_uid or metadata.st_gid != expected_gid:
+            raise ExecutorStateError(
+                f"executor state file must be owned by UID {expected_uid}, "
+                f"GID {expected_gid}"
+            )
+        if stat.S_IMODE(metadata.st_mode) != 0o600:
+            raise ExecutorStateError("executor state file mode must be 0600")
+        if metadata.st_size > EXECUTOR_STATE_MAX_BYTES:
+            raise ExecutorStateError("executor state file exceeds size limit")
+
+        chunks = []
+        total = 0
+        while total <= EXECUTOR_STATE_MAX_BYTES:
+            chunk = os.read(
+                descriptor,
+                min(4096, EXECUTOR_STATE_MAX_BYTES + 1 - total),
+            )
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+        if total > EXECUTOR_STATE_MAX_BYTES:
+            raise ExecutorStateError("executor state file exceeds size limit")
+    except OSError as error:
+        raise ExecutorStateError(
+            f"could not read executor state file: {error}"
+        ) from error
+    finally:
+        os.close(descriptor)
+
+    try:
+        data = _decode_json(b"".join(chunks), "executor state")
+    except InventoryBlocked as error:
+        raise ExecutorStateError(str(error)) from error
+    expected_keys = {"schema_version", "status", "updated_at", "reason"}
+    if not isinstance(data, dict) or set(data) != expected_keys:
+        raise ExecutorStateError("executor state has an invalid shape")
+    schema_version = data["schema_version"]
+    status = data["status"]
+    updated_at = data["updated_at"]
+    reason = data["reason"]
+    if (
+        isinstance(schema_version, bool)
+        or not isinstance(schema_version, int)
+        or schema_version != 1
+    ):
+        raise ExecutorStateError("executor state schema_version must be 1")
+    if not isinstance(status, str) or status not in {
+        "READY",
+        "IN_PROGRESS",
+        "INHIBITED",
+    }:
+        raise ExecutorStateError("executor state status is unsupported")
+    if (
+        not isinstance(updated_at, str)
+        or not updated_at.endswith("Z")
+        or len(updated_at) > 40
+    ):
+        raise ExecutorStateError("executor state updated_at must be a UTC timestamp")
+    try:
+        parsed_timestamp = datetime.datetime.fromisoformat(
+            updated_at[:-1] + "+00:00"
+        )
+    except ValueError as error:
+        raise ExecutorStateError(
+            "executor state updated_at must be a UTC timestamp"
+        ) from error
+    if parsed_timestamp.utcoffset() != datetime.timedelta(0):
+        raise ExecutorStateError("executor state updated_at must be UTC")
+    if (
+        not isinstance(reason, str)
+        or not reason.strip()
+        or len(reason) > 512
+        or any(ord(character) < 32 or ord(character) == 127 for character in reason)
+    ):
+        raise ExecutorStateError("executor state reason is invalid")
+    return ExecutorState(status, updated_at, reason)
+
+
+def _read_executor_state_directory(
+    state_directory, parent_directory, expected_uid, expected_gid
+):
+    directory_descriptor = _open_executor_state_directory(
+        state_directory,
+        parent_directory,
+        False,
+        expected_uid,
+        expected_gid,
+    )
+    try:
+        return _read_executor_state_at(
+            directory_descriptor, expected_uid, expected_gid
+        )
+    finally:
+        os.close(directory_descriptor)
+
+
+def _safe_state_reason(reason):
+    cleaned = " ".join(str(reason).split())
+    cleaned = "".join(
+        character
+        if ord(character) >= 32 and ord(character) != 127
+        else " "
+        for character in cleaned
+    )
+    cleaned = " ".join(cleaned.split())
+    return cleaned[:512] or "unspecified executor state transition"
+
+
+def _make_executor_state(status, reason):
+    return ExecutorState(
+        status=status,
+        updated_at=datetime.datetime.now(datetime.timezone.utc)
+        .isoformat(timespec="seconds")
+        .replace("+00:00", "Z"),
+        reason=_safe_state_reason(reason),
+    )
+
+
+def _persist_executor_state(
+    state,
+    state_directory,
+    parent_directory,
+    expected_uid,
+    expected_gid,
+    expected_current_status=None,
+    create_only=False,
+):
+    directory_descriptor = _open_executor_state_directory(
+        state_directory,
+        parent_directory,
+        False,
+        expected_uid,
+        expected_gid,
+    )
+    temporary_name = f".executor-state.{os.getpid()}.{os.urandom(8).hex()}"
+    temporary_descriptor = -1
+    try:
+        if create_only:
+            try:
+                os.stat(
+                    EXECUTOR_STATE_PATH.name,
+                    dir_fd=directory_descriptor,
+                    follow_symlinks=False,
+                )
+            except FileNotFoundError:
+                pass
+            else:
+                raise ExecutorStateError(
+                    "executor state already exists; initialization will not replace it"
+                )
+        else:
+            current_state = _read_executor_state_at(
+                directory_descriptor, expected_uid, expected_gid
+            )
+            if (
+                expected_current_status is not None
+                and current_state.status != expected_current_status
+            ):
+                raise ExecutorStateError(
+                    "executor state changed unexpectedly from "
+                    f"{expected_current_status} to {current_state.status}"
+                )
+
+        payload = json.dumps(
+            {
+                "schema_version": 1,
+                "status": state.status,
+                "updated_at": state.updated_at,
+                "reason": state.reason,
+            },
+            ensure_ascii=False,
+            sort_keys=True,
+        ).encode("utf-8") + b"\n"
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+        flags |= getattr(os, "O_NOFOLLOW", 0)
+        if hasattr(os, "O_CLOEXEC"):
+            flags |= os.O_CLOEXEC
+        temporary_descriptor = os.open(
+            temporary_name,
+            flags,
+            0o600,
+            dir_fd=directory_descriptor,
+        )
+        if os.geteuid() == ROOT_UID:
+            os.fchown(temporary_descriptor, expected_uid, expected_gid)
+        os.fchmod(temporary_descriptor, 0o600)
+        metadata = os.fstat(temporary_descriptor)
+        if (
+            not stat.S_ISREG(metadata.st_mode)
+            or metadata.st_uid != expected_uid
+            or metadata.st_gid != expected_gid
+            or stat.S_IMODE(metadata.st_mode) != 0o600
+        ):
+            raise ExecutorStateError(
+                "temporary executor state file has unsafe metadata"
+            )
+        offset = 0
+        while offset < len(payload):
+            written = os.write(temporary_descriptor, payload[offset:])
+            if written <= 0:
+                raise OSError("short write while storing executor state")
+            offset += written
+        os.fsync(temporary_descriptor)
+        os.close(temporary_descriptor)
+        temporary_descriptor = -1
+        os.replace(
+            temporary_name,
+            EXECUTOR_STATE_PATH.name,
+            src_dir_fd=directory_descriptor,
+            dst_dir_fd=directory_descriptor,
+        )
+        os.fsync(directory_descriptor)
+    except ExecutorStateError:
+        raise
+    except OSError as error:
+        raise ExecutorStateError(
+            f"could not durably store executor state: {error}"
+        ) from error
+    finally:
+        if temporary_descriptor >= 0:
+            os.close(temporary_descriptor)
+        with contextlib.suppress(OSError):
+            os.unlink(temporary_name, dir_fd=directory_descriptor)
+        os.close(directory_descriptor)
+
+
+def read_executor_state(
+    state_directory=None,
+    parent_directory=None,
+    expected_uid=None,
+    expected_gid=None,
+):
+    state_directory = state_directory or EXECUTOR_STATE_DIRECTORY
+    parent_directory = parent_directory or HOMELAB_MANAGER_DIRECTORY
+    expected_uid = ROOT_UID if expected_uid is None else expected_uid
+    expected_gid = ROOT_GID if expected_gid is None else expected_gid
+    return _read_executor_state_directory(
+        state_directory, parent_directory, expected_uid, expected_gid
+    )
+
+
+def initialize_executor_state(
+    state_directory=None,
+    parent_directory=None,
+    expected_uid=None,
+    expected_gid=None,
+):
+    state_directory = state_directory or EXECUTOR_STATE_DIRECTORY
+    parent_directory = parent_directory or HOMELAB_MANAGER_DIRECTORY
+    expected_uid = ROOT_UID if expected_uid is None else expected_uid
+    expected_gid = ROOT_GID if expected_gid is None else expected_gid
+    directory_descriptor = _open_executor_state_directory(
+        state_directory,
+        parent_directory,
+        True,
+        expected_uid,
+        expected_gid,
+    )
+    os.close(directory_descriptor)
+    _persist_executor_state(
+        _make_executor_state("READY", "initialized by administrator"),
+        state_directory,
+        parent_directory,
+        expected_uid,
+        expected_gid,
+        create_only=True,
+    )
+
+
+def clear_executor_inhibition(
+    reason,
+    state_directory=None,
+    parent_directory=None,
+    expected_uid=None,
+    expected_gid=None,
+):
+    if not isinstance(reason, str):
+        raise ExecutorStateError("clear-inhibit reason is required")
+    reason = reason.strip()
+    if (
+        not reason
+        or len(reason) > 512
+        or any(ord(character) < 32 or ord(character) == 127 for character in reason)
+    ):
+        raise ExecutorStateError(
+            "clear-inhibit reason must be 1-512 printable characters"
+        )
+    state_directory = state_directory or EXECUTOR_STATE_DIRECTORY
+    parent_directory = parent_directory or HOMELAB_MANAGER_DIRECTORY
+    expected_uid = ROOT_UID if expected_uid is None else expected_uid
+    expected_gid = ROOT_GID if expected_gid is None else expected_gid
+    current_state = read_executor_state(
+        state_directory, parent_directory, expected_uid, expected_gid
+    )
+    if current_state.status not in {"INHIBITED", "IN_PROGRESS"}:
+        raise ExecutorStateError(
+            f"executor state is {current_state.status}; it is not inhibited"
+        )
+    _persist_executor_state(
+        _make_executor_state("READY", f"cleared by administrator: {reason}"),
+        state_directory,
+        parent_directory,
+        expected_uid,
+        expected_gid,
+        expected_current_status=current_state.status,
+    )
+
+
 def mark_following_networks_aborted(configs, start_index, results):
     for config in configs[start_index:]:
         results[config.name] = ExecutionResult(
             "ABORTED",
-            "stopped after a previous network returned UNVERIFIED",
+            "stopped after a previous network could not be safely completed",
         )
 
 
-def apply_networks(configs, vm_directories, lock_path=DEFAULT_APPLY_LOCK):
+def apply_networks(
+    configs,
+    vm_directories,
+    lock_path=None,
+    state_directory=None,
+    state_parent_directory=None,
+    state_owner_uid=None,
+    state_owner_gid=None,
+):
     results = {}
+    state_directory = state_directory or EXECUTOR_STATE_DIRECTORY
+    state_parent_directory = (
+        state_parent_directory or HOMELAB_MANAGER_DIRECTORY
+    )
+    state_owner_uid = ROOT_UID if state_owner_uid is None else state_owner_uid
+    state_owner_gid = ROOT_GID if state_owner_gid is None else state_owner_gid
+    state_in_progress = False
+
+    def persist_state(status, reason, expected_current_status=None):
+        _persist_executor_state(
+            _make_executor_state(status, reason),
+            state_directory,
+            state_parent_directory,
+            state_owner_uid,
+            state_owner_gid,
+            expected_current_status=expected_current_status,
+        )
+
+    def inhibit_after_failure(reason):
+        try:
+            persist_state(
+                "INHIBITED",
+                reason,
+                expected_current_status="IN_PROGRESS",
+            )
+        except ExecutorStateError as error:
+            return (
+                f"{reason}; could not persist INHIBITED state, "
+                f"IN_PROGRESS remains fail-closed: {error}"
+            )
+        return reason
+
+    def inhibit_after_block(reason):
+        expected_status = "IN_PROGRESS" if state_in_progress else "READY"
+        try:
+            persist_state(
+                "INHIBITED",
+                reason,
+                expected_current_status=expected_status,
+            )
+        except ExecutorStateError as error:
+            return f"{reason}; could not persist INHIBITED state: {error}", False
+        return reason, True
+
     try:
         with exclusive_apply_lock(lock_path):
+            current_state = read_executor_state(
+                state_directory,
+                state_parent_directory,
+                state_owner_uid,
+                state_owner_gid,
+            )
+            if current_state.status != "READY":
+                raise ExecutorStateError(
+                    f"state is {current_state.status}; administrator action "
+                    "is required before another Apply"
+                )
+
             networks, snapshot, discovery, interface_indices = (
                 read_consistent_planning_state(vm_directories, configs)
             )
+            initial_plans = [
+                plan_network(config, networks, discovery, snapshot)
+                for config in configs
+            ]
+            blocked_plans = [
+                (config, plan)
+                for config, plan in zip(configs, initial_plans)
+                if plan.action == "BLOCK"
+            ]
+            if blocked_plans:
+                block_reason = "; ".join(
+                    f"{config.name}: {plan.reason}"
+                    for config, plan in blocked_plans
+                )
+                try:
+                    persist_state(
+                        "INHIBITED",
+                        f"Planner BLOCK during Apply: {block_reason}",
+                        expected_current_status="READY",
+                    )
+                except ExecutorStateError as error:
+                    reason = (
+                        "Planner returned BLOCK and persistent inhibition "
+                        f"could not be stored: {error}"
+                    )
+                    for config in configs:
+                        results[config.name] = ExecutionResult(
+                            "ABORTED", reason
+                        )
+                    return results
+
+                for config, plan in zip(configs, initial_plans):
+                    if plan.action == "BLOCK":
+                        reason = f"{plan.reason}; persistent inhibition recorded"
+                    else:
+                        reason = (
+                            "not executed because another configured network "
+                            "returned BLOCK"
+                        )
+                    results[config.name] = ExecutionResult(
+                        "SKIPPED", reason, plan.bridge, plan.action
+                    )
+                return results
+
             for config_index, config in enumerate(configs):
-                initial_plan = plan_network(config, networks, discovery, snapshot)
+                initial_plan = initial_plans[config_index]
                 if initial_plan.action != "ADD":
                     results[config.name] = ExecutionResult(
                         "SKIPPED",
@@ -1400,6 +2009,22 @@ def apply_networks(configs, vm_directories, lock_path=DEFAULT_APPLY_LOCK):
                         current_discovery,
                         current_snapshot,
                     )
+                    if current_plan.action == "BLOCK":
+                        reason, persisted = inhibit_after_block(
+                            "Planner returned BLOCK during pre-Apply "
+                            f"revalidation: {current_plan.reason}"
+                        )
+                        state_in_progress = False
+                        results[config.name] = ExecutionResult(
+                            "SKIPPED" if persisted else "ABORTED",
+                            reason,
+                            current_plan.bridge,
+                            "BLOCK",
+                        )
+                        mark_following_networks_aborted(
+                            configs, config_index + 1, results
+                        )
+                        break
                     if current_plan.action != "ADD" or current_plan.bridge != bridge:
                         results[config.name] = ExecutionResult(
                             "ABORTED",
@@ -1435,37 +2060,68 @@ def apply_networks(configs, vm_directories, lock_path=DEFAULT_APPLY_LOCK):
                     )
                     continue
 
+                if not state_in_progress:
+                    try:
+                        persist_state(
+                            "IN_PROGRESS",
+                            f"applying {config.name}",
+                            expected_current_status="READY",
+                        )
+                    except ExecutorStateError as error:
+                        results[config.name] = ExecutionResult(
+                            "ABORTED",
+                            "could not persist IN_PROGRESS before ifconfig: "
+                            f"{error}",
+                            bridge,
+                            "ADD",
+                        )
+                        mark_following_networks_aborted(
+                            configs, config_index + 1, results
+                        )
+                        break
+                    state_in_progress = True
+
                 try:
                     command_result = run_ifconfig_addm(bridge, config.interface)
                 except subprocess.TimeoutExpired:
+                    reason = inhibit_after_failure(
+                        f"ifconfig addm exceeded {APPLY_TIMEOUT_SECONDS} seconds"
+                    )
+                    state_in_progress = False
                     results[config.name] = ExecutionResult(
-                        "UNVERIFIED",
-                        f"ifconfig addm exceeded {APPLY_TIMEOUT_SECONDS} seconds",
-                        bridge,
-                        "ADD",
+                        "UNVERIFIED", reason, bridge, "ADD"
                     )
                     mark_following_networks_aborted(
                         configs, config_index + 1, results
                     )
                     break
                 except OSError as error:
-                    results[config.name] = ExecutionResult(
-                        "FAILED",
-                        f"could not execute ifconfig addm: {error}",
-                        bridge,
-                        "ADD",
+                    reason = inhibit_after_failure(
+                        f"could not execute ifconfig addm: {error}"
                     )
-                    continue
+                    state_in_progress = False
+                    results[config.name] = ExecutionResult(
+                        "FAILED", reason, bridge, "ADD"
+                    )
+                    mark_following_networks_aborted(
+                        configs, config_index + 1, results
+                    )
+                    break
 
                 if command_result.returncode != 0:
                     detail = command_result.stderr.strip() or command_result.stdout.strip()
                     reason = f"ifconfig addm exited with status {command_result.returncode}"
                     if detail:
                         reason += f": {detail}"
+                    reason = inhibit_after_failure(reason)
+                    state_in_progress = False
                     results[config.name] = ExecutionResult(
                         "FAILED", reason, bridge, "ADD"
                     )
-                    continue
+                    mark_following_networks_aborted(
+                        configs, config_index + 1, results
+                    )
+                    break
 
                 (
                     verified_networks,
@@ -1530,11 +2186,67 @@ def apply_networks(configs, vm_directories, lock_path=DEFAULT_APPLY_LOCK):
                         "ADD",
                     )
                 if results[config.name].status == "UNVERIFIED":
+                    results[config.name] = ExecutionResult(
+                        "UNVERIFIED",
+                        inhibit_after_failure(results[config.name].reason),
+                        bridge,
+                        "ADD",
+                    )
+                    state_in_progress = False
                     mark_following_networks_aborted(
                         configs, config_index + 1, results
                     )
                     break
-    except (LockUnavailable, OSError) as error:
+
+            if state_in_progress:
+                try:
+                    persist_state(
+                        "READY",
+                        "all attempted network changes were verified",
+                        expected_current_status="IN_PROGRESS",
+                    )
+                except ExecutorStateError as error:
+                    inhibition_error = None
+                    try:
+                        latest_state = read_executor_state(
+                            state_directory,
+                            state_parent_directory,
+                            state_owner_uid,
+                            state_owner_gid,
+                        )
+                        if latest_state.status in {"READY", "IN_PROGRESS"}:
+                            persist_state(
+                                "INHIBITED",
+                                "could not durably finalize Apply state: "
+                                f"{error}",
+                                expected_current_status=latest_state.status,
+                            )
+                    except ExecutorStateError as fallback_error:
+                        inhibition_error = fallback_error
+                    applied_names = [
+                        config.name
+                        for config in configs
+                        if results.get(config.name)
+                        and results[config.name].status == "APPLIED"
+                    ]
+                    if applied_names:
+                        config_name = applied_names[-1]
+                        previous = results[config_name]
+                        reason = (
+                            "membership was verified, but the final executor "
+                            f"state could not be durably stored: {error}"
+                        )
+                        if inhibition_error is not None:
+                            reason += (
+                                "; failed to persist the fallback inhibition: "
+                                f"{inhibition_error}"
+                            )
+                        results[config_name] = ExecutionResult(
+                            "UNVERIFIED", reason,
+                            previous.bridge,
+                            previous.plan_action,
+                        )
+    except (LockUnavailable, OSError, ExecutorStateError) as error:
         for config in configs:
             results[config.name] = ExecutionResult("ABORTED", str(error))
     return results
@@ -1569,7 +2281,60 @@ def main(argv=None):
         type=Path,
         help="root-managed policy for reading the user-owned UTM inventory",
     )
+    state_action = parser.add_mutually_exclusive_group()
+    state_action.add_argument(
+        "--state-status",
+        action="store_true",
+        help="show the root-managed Executor state",
+    )
+    state_action.add_argument(
+        "--state-init",
+        action="store_true",
+        help="initialize missing Executor state as READY (requires root)",
+    )
+    state_action.add_argument(
+        "--clear-inhibit",
+        metavar="REASON",
+        help="manually clear INHIBITED/IN_PROGRESS state with an audit reason",
+    )
     args = parser.parse_args(argv)
+    if args.state_status or args.state_init or args.clear_inhibit is not None:
+        if (
+            args.config is not None
+            or args.dry_run
+            or args.apply
+            or args.vm_directories
+            or args.inventory_policy is not None
+        ):
+            parser.error("Executor state commands cannot be combined with planner options")
+        if os.geteuid() != ROOT_UID:
+            print("EXECUTOR STATE: administrative commands require root", file=sys.stderr)
+            return 4
+        try:
+            validate_root_controlled_file(
+                Path(__file__),
+                "manager script",
+                expected_mode=0o644,
+                expected_gid=ROOT_GID,
+            )
+            with exclusive_apply_lock():
+                if args.state_status:
+                    state = read_executor_state()
+                    print(
+                        f"EXECUTOR STATE: {state.status} "
+                        f"(updated_at={state.updated_at}; reason={state.reason})"
+                    )
+                elif args.state_init:
+                    initialize_executor_state()
+                    print("EXECUTOR STATE: initialized as READY")
+                else:
+                    clear_executor_inhibition(args.clear_inhibit)
+                    print("EXECUTOR STATE: inhibition cleared to READY")
+        except (LockUnavailable, OSError, ValueError, ExecutorStateError) as error:
+            print(f"EXECUTOR STATE: BLOCKED: {error}", file=sys.stderr)
+            return 3
+        return 0
+
     if args.inventory_policy is not None and args.vm_directories:
         parser.error("--vm-dir and --inventory-policy are mutually exclusive")
     if args.inventory_policy is not None and args.apply:

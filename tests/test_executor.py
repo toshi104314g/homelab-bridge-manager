@@ -1,6 +1,7 @@
 import contextlib
 import importlib.util
 import io
+import os
 import subprocess
 import tempfile
 import unittest
@@ -53,6 +54,14 @@ def make_state(
 
 class ExecutorTests(unittest.TestCase):
     def apply_with(self, states, indices=None, command_result=None, command_error=None):
+        result, run_addm, _ = self.apply_with_state(
+            states, indices, command_result, command_error
+        )
+        return result, run_addm
+
+    def apply_with_state(
+        self, states, indices=None, command_result=None, command_error=None
+    ):
         indices = list(indices or [])
         if not indices:
             indices = [VALID_INDICES] * len(states)
@@ -66,6 +75,14 @@ class ExecutorTests(unittest.TestCase):
             for index, state in enumerate(states)
         ]
         with tempfile.TemporaryDirectory() as temp_dir:
+            temp_path = Path(temp_dir)
+            state_directory = temp_path / "state"
+            MODULE.initialize_executor_state(
+                state_directory,
+                temp_path,
+                os.geteuid(),
+                os.getegid(),
+            )
             with patch.object(
                 MODULE, "read_consistent_planning_state", side_effect=state_reads
             ), patch.object(
@@ -75,9 +92,18 @@ class ExecutorTests(unittest.TestCase):
                 return_value=command_result,
             ) as run_addm:
                 results = MODULE.apply_networks(
-                    [CONFIG], [Path(temp_dir)], Path(temp_dir) / "manager.lock"
+                    [CONFIG],
+                    [temp_path],
+                    temp_path / "manager.lock",
+                    state_directory,
+                    temp_path,
+                    os.geteuid(),
+                    os.getegid(),
                 )
-        return results[CONFIG.name], run_addm
+            final_state = MODULE.read_executor_state(
+                state_directory, temp_path, os.geteuid(), os.getegid()
+            )
+        return results[CONFIG.name], run_addm, final_state
 
     def test_snapshot_capture_detects_interface_index_change(self):
         state = make_state()
@@ -338,6 +364,14 @@ class ExecutorTests(unittest.TestCase):
         states = [make_state(), make_state(), make_state()]
         state_reads = [(*state, VALID_INDICES) for state in states]
         with tempfile.TemporaryDirectory() as temp_dir:
+            temp_path = Path(temp_dir)
+            state_directory = temp_path / "state"
+            MODULE.initialize_executor_state(
+                state_directory,
+                temp_path,
+                os.geteuid(),
+                os.getegid(),
+            )
             with patch.object(
                 MODULE, "read_consistent_planning_state", side_effect=state_reads
             ) as read_state, patch.object(
@@ -347,8 +381,12 @@ class ExecutorTests(unittest.TestCase):
             ) as run_addm:
                 results = MODULE.apply_networks(
                     [CONFIG, second_config],
-                    [],
-                    Path(temp_dir) / "manager.lock",
+                    [temp_path],
+                    temp_path / "manager.lock",
+                    state_directory,
+                    temp_path,
+                    os.geteuid(),
+                    os.getegid(),
                 )
 
         self.assertEqual(results[CONFIG.name].status, "UNVERIFIED")
