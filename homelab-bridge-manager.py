@@ -825,12 +825,12 @@ def make_inventory_planning_state_reader(policy, configs):
     def read_inventory_state(vm_directories, current_configs):
         nonlocal initial_identity
         networks = read_inventory(policy)
+        validate_inventory_policy_match(policy, networks, current_configs)
         identity = _inventory_identity_fingerprint(networks)
         if initial_identity is not None and identity != initial_identity:
             raise InventoryIdentityChanged(
                 "inventory UUID/MAC mapping changed during Apply"
             )
-        validate_inventory_policy_match(policy, networks, current_configs)
         if initial_identity is None:
             initial_identity = identity
         return read_inventory_planning_state(networks)

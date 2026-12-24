@@ -472,7 +472,7 @@ class ExecutorPersistentStateTests(unittest.TestCase):
         read_inventory.assert_not_called()
         run_addm.assert_not_called()
 
-    def test_inventory_identity_change_during_prevalidation_aborts_before_guard(self):
+    def test_inventory_allowlist_mismatch_during_prevalidation_inhibits(self):
         self.initialize()
         changed_inventory = {UUID_A: {"aa:bb:cc:dd:ee:02"}}
         result, run_addm, read_inventory = self.apply_with_inventory(
@@ -480,14 +480,15 @@ class ExecutorPersistentStateTests(unittest.TestCase):
             [make_state()],
         )
 
-        self.assertEqual(result.status, "ABORTED")
-        self.assertIn("inventory identity changed", result.reason)
+        self.assertEqual(result.status, "SKIPPED")
+        self.assertEqual(result.plan_action, "BLOCK")
+        self.assertIn("does not exactly match policy allowed_networks", result.reason)
         self.assertEqual(read_inventory.call_count, 2)
-        self.assertEqual(self.read_state().status, "READY")
+        self.assertEqual(self.read_state().status, "INHIBITED")
         self.assertIsNone(self.read_guard())
         run_addm.assert_not_called()
 
-    def test_inventory_identity_change_after_guard_prevents_ifconfig(self):
+    def test_inventory_allowlist_mismatch_after_guard_inhibits_and_keeps_guard(self):
         self.initialize()
         changed_inventory = {UUID_A: {"aa:bb:cc:dd:ee:02"}}
         result, run_addm, read_inventory = self.apply_with_inventory(
@@ -495,11 +496,12 @@ class ExecutorPersistentStateTests(unittest.TestCase):
             [make_state(), make_state()],
         )
 
-        self.assertEqual(result.status, "ABORTED")
-        self.assertIn("after guard persistence", result.reason)
+        self.assertEqual(result.status, "SKIPPED")
+        self.assertEqual(result.plan_action, "BLOCK")
+        self.assertIn("does not exactly match policy allowed_networks", result.reason)
         self.assertEqual(read_inventory.call_count, 3)
-        self.assertEqual(self.read_state().status, "READY")
-        self.assertIsNone(self.read_guard())
+        self.assertEqual(self.read_state().status, "INHIBITED")
+        self.assertIsNotNone(self.read_guard())
         run_addm.assert_not_called()
 
     def test_inventory_wait_after_guard_is_nonmutating_wait(self):
@@ -530,6 +532,28 @@ class ExecutorPersistentStateTests(unittest.TestCase):
                 NETWORKS,
                 MODULE.InventoryWait("inventory collection incomplete"),
             ],
+            [
+                make_state(),
+                make_state(),
+                make_state(),
+            ],
+            command_result=subprocess.CompletedProcess(
+                args=[], returncode=0, stdout="", stderr=""
+            ),
+        )
+
+        self.assertEqual(result.status, "UNVERIFIED")
+        self.assertIn("post-execution", result.reason)
+        self.assertEqual(read_inventory.call_count, 4)
+        self.assertEqual(self.read_state().status, "INHIBITED")
+        self.assertIsNotNone(self.read_guard())
+        run_addm.assert_called_once_with("bridge100", "vlan2")
+
+    def test_inventory_allowlist_mismatch_after_ifconfig_is_unverified_and_inhibits(self):
+        self.initialize()
+        changed_inventory = {UUID_A: {"aa:bb:cc:dd:ee:02"}}
+        result, run_addm, read_inventory = self.apply_with_inventory(
+            [NETWORKS, NETWORKS, NETWORKS, changed_inventory],
             [
                 make_state(),
                 make_state(),
