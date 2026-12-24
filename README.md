@@ -77,7 +77,7 @@ Before each `ADD`, the manager reads interface indices before and after each dis
 
 `NOOP`, `WAIT`, and `BLOCK` plans are printed distinctly; in apply mode they are reported as `SKIPPED [NOOP|WAIT|BLOCK]` and never invoke `ifconfig`. Exit codes are `0` for successful planning/application or `NOOP`, `2` for `WAIT`, `3` for `BLOCK`, `1` for `ABORTED`/`FAILED`/`UNVERIFIED`, and `4` when root privileges or trusted installation paths are missing. Execution errors take precedence over `BLOCK`, which takes precedence over `WAIT`, when results are mixed. A nonblocking `fcntl.flock()` lock at `/var/run/homelab-bridge-manager.lock` prevents concurrent manager executions.
 
-Use Python isolated mode (`-I`) for root execution to ignore `PYTHONPATH`, Python environment variables, and user site-packages. `--apply` requires root and rejects a script or configuration path containing symlinks or any file/directory that is not root-owned or is group/world-writable. The inventory mode is a separate dry-run-only path: it requires root, reads only the fixed inbox path, and never enables the Executor.
+Use Python isolated mode (`-I`) for root execution to ignore `PYTHONPATH`, Python environment variables, and user site-packages. `--apply` requires root and rejects a script or configuration path containing symlinks or any file/directory that is not root-owned or is group/world-writable. Inventory mode is separate from direct UTM discovery and always reads only the fixed inbox path: schema-v1 policy permits Dry Run only, while schema-v2 policy adds a root-managed UUID/MAC allowlist for one-network manual Apply. It never falls back to direct UTM discovery.
 
 The VM `.utm/config.plist` files normally remain owned and writable by the logged-in user; their HostNetUuid and MAC data is therefore an operator-controlled trust input, not authenticated identity. FDB learning is also unauthenticated and MACs can be spoofed. A live FDB entry and ifindex revalidation reduce mistakes but do not establish trust against hostile guests/users or eliminate kernel-state races. Use `--apply` only when the UTM configurations and VMs are trusted. The LaunchDaemon template below is dry-run-only and is not installed or bootstrapped by this project.
 
@@ -156,11 +156,11 @@ The original Phase 7A system LaunchDaemon was tested with direct UTM discovery, 
      /Library/HomelabBridgeManager/inbox
    ```
 
-2. Make a private deployment copy of `inventory-policy.example.json`, replace its string placeholder `collector_uid` with the numeric UID from `id -u your-short-name`, and install it root-owned with mode `600`. Do not change the fixed `inventory_path` or raise `maximum_age_seconds` above 60. Install the LaunchDaemon template; it has no user-specific VM path. In the private user LaunchAgent plist, set `--vm-dir` to the actual absolute VM directory (for example, `/Users/your-short-name/VirtualMachines`).
+2. Make a private deployment copy of `inventory-policy.example.json`, replace the sample `collector_uid` with the numeric UID from `id -u your-short-name`, and replace the sample UUID/MAC pair in `allowed_networks` with the complete normalized UUID/MAC mapping expected from the configured Collector roots. Never commit real UID, UUID, or MAC values. Install the policy root-owned with mode `600`; keep the fixed `inventory_path` and `maximum_age_seconds` at or below 60. Install the LaunchDaemon template; it has no user-specific VM path. In the private user LaunchAgent plist, set `--vm-dir` to the actual absolute VM directory (for example, `/Users/your-short-name/VirtualMachines`).
 
    ```sh
    cp inventory-policy.example.json "$HOME/inventory-policy.json"
-   # Edit collector_uid in this private copy before installation.
+   # Replace the sample UID and allowlist only in this private copy.
    sudo install -o root -g wheel -m 600 \
      "$HOME/inventory-policy.json" \
      /Library/HomelabBridgeManager/inventory-policy.json
@@ -291,11 +291,11 @@ Exit `0` means collection completed, exit `2` means an incomplete inventory was 
 
 This user LaunchAgent reads UTM config in that user's context, which may avoid the system LaunchDaemon's TCC denial; it does not bypass TCC. If access remains denied, inspect the Collector's stderr and macOS privacy logs. Do not grant Full Disk Access, change TCC/PPPC, or broaden filesystem permissions automatically. The Phase 7A.1 implementation does not register either launchd job or perform VM/network operations.
 
-## Root-side inventory reader (Phase 7A.2)
+## Root-side inventory reader and Executor (Phase 7B.2)
 
-The manager accepts `--inventory-policy` only with `--config` and `--dry-run`. It is mutually exclusive with `--vm-dir`; combining it with `--apply` is rejected. Inventory errors never fall back to direct UTM discovery. This mode requires root and validates the manager script, config, and policy as root-controlled inputs.
+The manager accepts `--inventory-policy` with `--config` and either `--dry-run` or `--apply`. It is mutually exclusive with `--vm-dir`. Policy schema version 1 remains Dry Run-only. Version 2 requires `allowed_networks`, a non-empty list of unique normalized UUID/MAC mappings; Apply is allowed only when the complete normalized mapping in the fresh Inventory exactly matches this root-owned policy and the configured target UUID is allowlisted. Inventory Apply accepts exactly one configured network. Unsupported policy versions and mismatches are rejected; there is no fallback to direct UTM discovery. Inventory mode requires root and validates the manager script, config, and policy as root-controlled inputs.
 
-`inventory-policy.example.json` shows the policy format. Install a private root-owned copy as `/Library/HomelabBridgeManager/inventory-policy.json`, mode `600`; set `collector_uid` to the actual numeric UID of the LaunchAgent user. The reader accepts a maximum age from 1 through 60 seconds and a small, fixed 5-second allowance for future clock skew. The policy path must name the fixed inbox file; the inventory cannot supply a path or command.
+`inventory-policy.example.json` is a schema-v2 example with synthetic sample identities. Install a private root-owned copy as `/Library/HomelabBridgeManager/inventory-policy.json`, mode `600`; set `collector_uid` to the actual numeric UID of the LaunchAgent user and replace the sample allowlist with the exact identities expected from all configured Collector roots. The reader accepts a maximum age from 1 through 60 seconds and a small, fixed 5-second allowance for future clock skew. The policy path must name the fixed inbox file; the inventory cannot supply a path or command.
 
 The expected ownership and modes are:
 
@@ -309,6 +309,8 @@ The expected ownership and modes are:
 
 The Reader opens the fixed inbox relative to directory file descriptors with no-follow and nonblocking flags, then verifies file type, UID, mode, and a 1 MiB maximum size using `fstat()`. This prevents symlink traversal and FIFO hangs. It rejects duplicate JSON keys, unsupported schema versions, noncanonical UUID/MAC values, duplicate UUIDs or MACs, malformed shapes, incomplete errors on a purportedly complete inventory, and invalid timestamps. Missing, stale, or `complete=false` inventory produces `WAIT` (exit 2); unsafe file metadata or invalid content produces `BLOCK` (exit 3). A complete empty network list is valid input and proceeds through the existing Planner, which will decide the configured network status.
 
+Inventory Apply uses the same Planner, pre-change Executor, Transaction Guard, and Persistent Inhibition as direct Apply, but injects a fresh Inventory-backed state reader at initial discovery, pre-Apply revalidation, post-Guard final revalidation, and post-execution verification. Every read rechecks freshness and the full policy mapping. The identity comparison contains only normalized UUID/MAC pairs, so `generated_at` may advance between reads without interrupting an otherwise identical mapping. Before `ifconfig`, Inventory `WAIT` or a mapping change prevents the mutation; policy violations persistently inhibit. After `ifconfig`, an Inventory `WAIT`, `BLOCK`, or identity change is `UNVERIFIED`, leaves the Guard in place, and inhibits further Apply until an administrator inspects and clears it. These checks reduce races but do not authenticate VM/MAC identity or eliminate external network changes.
+
 Example dry-run invocation:
 
 ```sh
@@ -319,7 +321,7 @@ sudo /usr/bin/python3 -I \
   --dry-run
 ```
 
-The updated LaunchDaemon template uses this inventory mode but remains unregistered and disabled. Phase 7A.2 does not modify the real LaunchAgent/LaunchDaemon, start a VM, or execute network changes. Launchd integration and VM startup testing remain Phase 7A.3.
+After separate review and explicit manual approval, the one-network Inventory Apply CLI uses the same arguments with `--apply` instead of `--dry-run`. Do not use the example identities as an authorization policy. The LaunchDaemon template remains `--dry-run`-only and must not invoke Apply. This code change does not install files, enable either launchd job, start a VM, or execute network changes; real-machine Apply remains a later, separately approved phase.
 
 ## Tests
 

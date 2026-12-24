@@ -309,6 +309,149 @@ class InventoryReaderTests(unittest.TestCase):
         self.assertEqual(policy.inventory_path, self.inventory_path)
         self.assertEqual(policy.collector_uid, TEST_COLLECTOR_UID)
         self.assertEqual(policy.maximum_age_seconds, 60)
+        self.assertEqual(policy.schema_version, 1)
+
+    def test_inventory_policy_v2_loads_normalized_allowlist(self):
+        policy_path = self.root / "inventory-policy.json"
+        policy_path.write_text(
+            json.dumps(
+                {
+                    "schema_version": 2,
+                    "collector_uid": TEST_COLLECTOR_UID,
+                    "inventory_path": str(self.inventory_path),
+                    "maximum_age_seconds": 60,
+                    "allowed_networks": [
+                        {"uuid": UUID_A, "macs": [MAC_A]},
+                        {"uuid": UUID_B, "macs": [MAC_B]},
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+        policy_path.chmod(0o600)
+        with patch.object(MODULE, "validate_root_controlled_file"):
+            policy = MODULE.load_inventory_policy(policy_path)
+
+        self.assertEqual(policy.schema_version, 2)
+        self.assertEqual(
+            policy.allowed_networks,
+            {UUID_A: {MAC_A}, UUID_B: {MAC_B}},
+        )
+
+    def test_inventory_policy_v2_rejects_invalid_allowlist(self):
+        policy_path = self.root / "inventory-policy.json"
+        invalid_allowlists = (
+            [],
+            [{"uuid": UUID_A.lower(), "macs": [MAC_A]}],
+            [{"uuid": UUID_A, "macs": ["AA:BB:CC:DD:EE:01"]}],
+            [
+                {"uuid": UUID_A, "macs": [MAC_A]},
+                {"uuid": UUID_B, "macs": [MAC_A]},
+            ],
+        )
+        with patch.object(MODULE, "validate_root_controlled_file"):
+            for allowed_networks in invalid_allowlists:
+                with self.subTest(allowed_networks=allowed_networks):
+                    policy_path.write_text(
+                        json.dumps(
+                            {
+                                "schema_version": 2,
+                                "collector_uid": TEST_COLLECTOR_UID,
+                                "inventory_path": str(self.inventory_path),
+                                "maximum_age_seconds": 60,
+                                "allowed_networks": allowed_networks,
+                            }
+                        ),
+                        encoding="utf-8",
+                    )
+                    policy_path.chmod(0o600)
+                    with self.assertRaises(MODULE.InventoryBlocked):
+                        MODULE.load_inventory_policy(policy_path)
+
+    def test_inventory_policy_rejects_unallowlisted_configured_uuid(self):
+        policy = MODULE.InventoryPolicy(
+            TEST_COLLECTOR_UID,
+            self.inventory_path,
+            60,
+            schema_version=2,
+            allowed_networks={UUID_A: {MAC_A}},
+        )
+        config = MODULE.NetworkConfig("Mgmt-LAN2", UUID_B, "vlan3", "en7", 30)
+
+        with self.assertRaisesRegex(MODULE.InventoryBlocked, "configured network UUID"):
+            MODULE.validate_inventory_policy_match(
+                policy, {UUID_A: {MAC_A}}, [config]
+            )
+
+    def test_inventory_policy_rejects_unsupported_version(self):
+        policy_path = self.root / "inventory-policy.json"
+        policy_path.write_text(
+            json.dumps(
+                {
+                    "schema_version": 3,
+                    "collector_uid": TEST_COLLECTOR_UID,
+                    "inventory_path": str(self.inventory_path),
+                    "maximum_age_seconds": 60,
+                }
+            ),
+            encoding="utf-8",
+        )
+        policy_path.chmod(0o600)
+        with patch.object(MODULE, "validate_root_controlled_file"):
+            with self.assertRaisesRegex(
+                MODULE.InventoryBlocked, "schema_version is unsupported"
+            ):
+                MODULE.load_inventory_policy(policy_path)
+
+    def test_inventory_generated_at_updates_do_not_change_identity_fingerprint(self):
+        now = datetime.datetime.now(datetime.timezone.utc)
+        first_generated_at = (
+            now - datetime.timedelta(seconds=1)
+        ).isoformat(timespec="microseconds").replace("+00:00", "Z")
+        second_generated_at = now.isoformat(
+            timespec="microseconds"
+        ).replace("+00:00", "Z")
+        self.assertNotEqual(first_generated_at, second_generated_at)
+        self.write_inventory(
+            inventory_document(generated_at=first_generated_at)
+        )
+        policy = MODULE.InventoryPolicy(
+            TEST_COLLECTOR_UID,
+            self.inventory_path,
+            60,
+            schema_version=2,
+            allowed_networks={UUID_A: {MAC_A}},
+        )
+        config = MODULE.NetworkConfig("Mgmt-LAN1", UUID_A, "vlan2", "en7", 20)
+        planning_reader = MODULE.make_inventory_planning_state_reader(
+            policy, [config]
+        )
+        snapshot = MODULE.InterfaceSnapshot(
+            interfaces={"en7", "vlan2", "bridge100", "vmenet0"},
+            bridge_members={"bridge100": {"vmenet0"}},
+            fdb_entries={
+                "bridge100": [MODULE.FdbEntry(MAC_A, 1, "vmenet0", 300)]
+            },
+            vlans={"vlan2": MODULE.VlanInfo(20, "en7")},
+        )
+        planning_state = (
+            {UUID_A: {MAC_A}},
+            snapshot,
+            MODULE.resolve_discovery({UUID_A: {MAC_A}}, snapshot),
+            {"en7": 7, "vlan2": 20, "bridge100": 100, "vmenet0": 50},
+        )
+        with patch.object(
+            MODULE,
+            "read_inventory_planning_state",
+            return_value=planning_state[:3],
+        ), patch.object(
+            MODULE, "get_interface_indices", return_value=planning_state[3]
+        ):
+            self.assertEqual(planning_reader([], [config]), planning_state)
+            self.write_inventory(
+                inventory_document(generated_at=second_generated_at)
+            )
+            self.assertEqual(planning_reader([], [config]), planning_state)
 
     def test_inventory_policy_rejects_noncanonical_policy_path(self):
         with self.assertRaisesRegex(MODULE.InventoryBlocked, "policy path must be"):
@@ -414,6 +557,42 @@ class InventoryCliTests(unittest.TestCase):
         get_vm_networks.assert_not_called()
         apply_networks.assert_not_called()
 
+    def test_v2_policy_allows_dry_run_when_full_allowlist_matches(self):
+        policy = MODULE.InventoryPolicy(
+            TEST_COLLECTOR_UID,
+            MODULE.INVENTORY_PATH,
+            60,
+            schema_version=2,
+            allowed_networks={UUID_A: {MAC_A}},
+        )
+        with tempfile.TemporaryDirectory() as temp_dir:
+            config_path = self.write_network_config(temp_dir)
+            output = io.StringIO()
+            with patch.object(MODULE.os, "geteuid", return_value=0), patch.object(
+                MODULE, "validate_root_controlled_file"
+            ), patch.object(
+                MODULE, "load_inventory_policy", return_value=policy
+            ), patch.object(
+                MODULE, "read_inventory", return_value={UUID_A: {MAC_A}}
+            ), patch.object(
+                MODULE, "get_interface_snapshot", return_value=self.make_snapshot()
+            ), patch.object(
+                MODULE, "apply_networks"
+            ) as apply_networks, contextlib.redirect_stdout(output):
+                exit_code = MODULE.main(
+                    [
+                        "--inventory-policy",
+                        "/tmp/inventory-policy.json",
+                        "--config",
+                        str(config_path),
+                        "--dry-run",
+                    ]
+                )
+
+        self.assertEqual(exit_code, 0)
+        self.assertIn("DRY-RUN Mgmt-LAN1: ADD (bridge100)", output.getvalue())
+        apply_networks.assert_not_called()
+
     def test_valid_empty_inventory_uses_planner_and_returns_wait(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             config_path = self.write_network_config(temp_dir)
@@ -485,8 +664,9 @@ class InventoryCliTests(unittest.TestCase):
                 get_snapshot.assert_not_called()
 
     def test_inventory_mode_rejects_vm_dir_and_apply(self):
-        for arguments in (
-            [
+        with self.assertRaises(SystemExit) as error:
+            MODULE.main(
+                [
                 "--inventory-policy",
                 "policy.json",
                 "--vm-dir",
@@ -494,19 +674,130 @@ class InventoryCliTests(unittest.TestCase):
                 "--config",
                 "networks.json",
                 "--dry-run",
-            ],
-            [
-                "--inventory-policy",
-                "policy.json",
-                "--config",
-                "networks.json",
-                "--apply",
-            ],
-        ):
-            with self.subTest(arguments=arguments):
-                with self.assertRaises(SystemExit) as error:
-                    MODULE.main(arguments)
-                self.assertEqual(error.exception.code, 2)
+                ]
+            )
+        self.assertEqual(error.exception.code, 2)
+
+    def test_inventory_v1_apply_is_rejected_without_executor(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            config_path = self.write_network_config(temp_dir)
+            error_output = io.StringIO()
+            with patch.object(MODULE.os, "geteuid", return_value=0), patch.object(
+                MODULE, "validate_root_controlled_file"
+            ), patch.object(
+                MODULE, "validate_apply_paths"
+            ), patch.object(
+                MODULE,
+                "load_inventory_policy",
+                return_value=MODULE.InventoryPolicy(
+                    TEST_COLLECTOR_UID, MODULE.INVENTORY_PATH, 60
+                ),
+            ), patch.object(MODULE, "apply_networks") as apply_networks, contextlib.redirect_stderr(
+                error_output
+            ):
+                exit_code = MODULE.main(
+                    [
+                        "--inventory-policy",
+                        "/tmp/inventory-policy.json",
+                        "--config",
+                        str(config_path),
+                        "--apply",
+                    ]
+                )
+
+        self.assertEqual(exit_code, 3)
+        self.assertIn("schema-version-2", error_output.getvalue())
+        apply_networks.assert_not_called()
+
+    def test_inventory_v2_apply_routes_through_shared_executor(self):
+        policy = MODULE.InventoryPolicy(
+            TEST_COLLECTOR_UID,
+            MODULE.INVENTORY_PATH,
+            60,
+            schema_version=2,
+            allowed_networks={UUID_A: {MAC_A}},
+        )
+        with tempfile.TemporaryDirectory() as temp_dir:
+            config_path = self.write_network_config(temp_dir)
+            output = io.StringIO()
+            with patch.object(MODULE.os, "geteuid", return_value=0), patch.object(
+                MODULE, "validate_root_controlled_file"
+            ), patch.object(
+                MODULE, "validate_apply_paths"
+            ), patch.object(
+                MODULE, "load_inventory_policy", return_value=policy
+            ), patch.object(
+                MODULE,
+                "apply_networks",
+                return_value={
+                    "Mgmt-LAN1": MODULE.ExecutionResult(
+                        "APPLIED", "verified", "bridge100", "ADD"
+                    )
+                },
+            ) as apply_networks, patch.object(
+                MODULE, "get_vm_networks"
+            ) as get_vm_networks, contextlib.redirect_stdout(output):
+                exit_code = MODULE.main(
+                    [
+                        "--inventory-policy",
+                        "/tmp/inventory-policy.json",
+                        "--config",
+                        str(config_path),
+                        "--apply",
+                    ]
+                )
+
+        self.assertEqual(exit_code, 0)
+        self.assertIn("APPLY Mgmt-LAN1: APPLIED", output.getvalue())
+        self.assertTrue(
+            callable(apply_networks.call_args.kwargs["planning_state_reader"])
+        )
+        get_vm_networks.assert_not_called()
+
+    def test_inventory_apply_rejects_multiple_networks(self):
+        policy = MODULE.InventoryPolicy(
+            TEST_COLLECTOR_UID,
+            MODULE.INVENTORY_PATH,
+            60,
+            schema_version=2,
+            allowed_networks={UUID_A: {MAC_A}, UUID_B: {MAC_B}},
+        )
+        with tempfile.TemporaryDirectory() as temp_dir:
+            config_path = self.write_network_config(temp_dir)
+            config_data = json.loads(config_path.read_text(encoding="utf-8"))
+            second = json.loads(json.dumps(config_data["networks"][0]))
+            second["name"] = "Mgmt-LAN2"
+            second["host_net_uuid"] = UUID_B
+            second["uplink"] = {
+                "interface": "vlan3",
+                "parent": "en7",
+                "vlan_id": 30,
+            }
+            config_data["networks"].append(second)
+            config_path.write_text(json.dumps(config_data), encoding="utf-8")
+            error_output = io.StringIO()
+            with patch.object(MODULE.os, "geteuid", return_value=0), patch.object(
+                MODULE, "validate_root_controlled_file"
+            ), patch.object(
+                MODULE, "validate_apply_paths"
+            ), patch.object(
+                MODULE, "load_inventory_policy", return_value=policy
+            ), patch.object(MODULE, "apply_networks") as apply_networks, contextlib.redirect_stderr(
+                error_output
+            ):
+                exit_code = MODULE.main(
+                    [
+                        "--inventory-policy",
+                        "/tmp/inventory-policy.json",
+                        "--config",
+                        str(config_path),
+                        "--apply",
+                    ]
+                )
+
+        self.assertEqual(exit_code, 3)
+        self.assertIn("exactly one", error_output.getvalue())
+        apply_networks.assert_not_called()
 
     def test_inventory_mode_requires_root(self):
         with tempfile.TemporaryDirectory() as temp_dir:

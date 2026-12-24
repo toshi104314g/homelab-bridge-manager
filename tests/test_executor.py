@@ -110,11 +110,14 @@ class ExecutorTests(unittest.TestCase):
         changed_indices = dict(VALID_INDICES, bridge100=101)
         with patch.object(
             MODULE, "get_interface_indices", side_effect=[VALID_INDICES, changed_indices]
-        ), patch.object(MODULE, "read_planning_state", return_value=state):
+        ), patch.object(
+            MODULE, "read_planning_state", return_value=state
+        ) as read_state:
             networks, snapshot, discovery, _ = MODULE.read_consistent_planning_state(
                 [Path(".")], [CONFIG]
             )
 
+        read_state.assert_called_once_with([Path(".")])
         result = MODULE.plan_network(CONFIG, networks, discovery, snapshot)
         self.assertEqual(result.action, "WAIT")
         self.assertIn("changed while taking snapshot", result.reason)

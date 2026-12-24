@@ -15,7 +15,7 @@ bridge100: flags=8a63<UP,BROADCAST,RUNNING> mtu 1500
 \tmember: vmenet0 flags=3<LEARNING,DISCOVER>
 \tmember: vlan2 flags=3<LEARNING,DISCOVER>
 \tAddress cache:
-\t\t6a:2b:82:7f:3d:a2 Vlan1 vmenet0 644 flags=0<>
+\t\t02:00:00:00:00:02 Vlan1 vmenet0 644 flags=0<>
 vlan2: flags=8843<UP,BROADCAST,RUNNING> mtu 1500
 \tvlan: 20 parent interface: en7
 en7: flags=8843<UP,BROADCAST,RUNNING> mtu 1500
@@ -25,7 +25,7 @@ en7: flags=8843<UP,BROADCAST,RUNNING> mtu 1500
 class InterfaceSnapshotTests(unittest.TestCase):
     def test_parses_fdb_entry_details(self):
         entries = MODULE.parse_fdb_entries(
-            "6a:2b:82:7f:3d:a2 Vlan1 vmenet0 644 flags=0<>\n"
+            "02:00:00:00:00:02 Vlan1 vmenet0 644 flags=0<>\n"
             "aa:bb:cc:dd:ee:ff Vlan20 vlan2 static flags=0<STATIC>\n"
             "aa:bb:cc:dd:ee:02 Vlan1 vmenet1 0 flags=0<>\n"
             "aa:bb:cc:dd:ee:03 Vlan1 vmenet2 300 flags=0<STATIC>"
@@ -34,7 +34,7 @@ class InterfaceSnapshotTests(unittest.TestCase):
         self.assertEqual(
             entries,
             [
-                MODULE.FdbEntry("6a:2b:82:7f:3d:a2", 1, "vmenet0", 644),
+                MODULE.FdbEntry("02:00:00:00:00:02", 1, "vmenet0", 644),
                 MODULE.FdbEntry("aa:bb:cc:dd:ee:ff", 20, "vlan2", 0, True),
                 MODULE.FdbEntry("aa:bb:cc:dd:ee:02", 1, "vmenet1", 0, False),
                 MODULE.FdbEntry("aa:bb:cc:dd:ee:03", 1, "vmenet2", 300, True),
@@ -63,7 +63,7 @@ class InterfaceSnapshotTests(unittest.TestCase):
             "ifconfig",
             side_effect=[
                 SAMPLE_IFCONFIG,
-                "6a:2b:82:7f:3d:a2 Vlan1 vmenet0 644 flags=0<>",
+                "02:00:00:00:00:02 Vlan1 vmenet0 644 flags=0<>",
             ],
         ) as ifconfig:
             snapshot = MODULE.get_interface_snapshot()
@@ -75,7 +75,7 @@ class InterfaceSnapshotTests(unittest.TestCase):
         self.assertIn("vlan2", snapshot.interfaces)
         self.assertEqual(
             snapshot.fdb_entries["bridge100"],
-            [MODULE.FdbEntry("6a:2b:82:7f:3d:a2", 1, "vmenet0", 644)],
+            [MODULE.FdbEntry("02:00:00:00:00:02", 1, "vmenet0", 644)],
         )
 
     def test_bridge_fdb_command_failure_marks_snapshot_incomplete(self):

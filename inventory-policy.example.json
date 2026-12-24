@@ -1,6 +1,14 @@
 {
-  "schema_version": 1,
-  "collector_uid": "REPLACE_WITH_COLLECTOR_UID",
+  "schema_version": 2,
+  "collector_uid": 12345,
   "inventory_path": "/Library/HomelabBridgeManager/inbox/utm-inventory.json",
-  "maximum_age_seconds": 60
+  "maximum_age_seconds": 60,
+  "allowed_networks": [
+    {
+      "uuid": "12345678-1234-1234-1234-123456789ABC",
+      "macs": [
+        "02:00:00:00:00:01"
+      ]
+    }
+  ]
 }

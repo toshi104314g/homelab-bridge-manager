@@ -116,6 +116,56 @@ class ExecutorPersistentStateTests(unittest.TestCase):
             )
         return results[CONFIG.name], run_addm
 
+    def apply_with_inventory(
+        self,
+        inventory_reads,
+        states,
+        command_result=None,
+        policy_networks=None,
+    ):
+        policy_networks = NETWORKS if policy_networks is None else policy_networks
+        policy = MODULE.InventoryPolicy(
+            self.owner_uid,
+            MODULE.INVENTORY_PATH,
+            60,
+            schema_version=2,
+            allowed_networks=policy_networks,
+        )
+        planning_reader = MODULE.make_inventory_planning_state_reader(
+            policy, [CONFIG]
+        )
+        planning_state_reads = list(states)
+        command_result = command_result or subprocess.CompletedProcess(
+            args=[], returncode=0, stdout="", stderr=""
+        )
+        with patch.object(
+            MODULE, "read_inventory", side_effect=inventory_reads
+        ) as read_inventory, patch.object(
+            MODULE,
+            "read_inventory_planning_state",
+            side_effect=planning_state_reads,
+        ), patch.object(
+            MODULE,
+            "get_interface_indices",
+            side_effect=[VALID_INDICES]
+            * (len(inventory_reads) + len(planning_state_reads)),
+        ), patch.object(
+            MODULE,
+            "run_ifconfig_addm",
+            return_value=command_result,
+        ) as run_addm:
+            results = MODULE.apply_networks(
+                [CONFIG],
+                [],
+                self.lock_path,
+                self.state_directory,
+                self.parent_directory,
+                self.owner_uid,
+                self.owner_gid,
+                planning_state_reader=planning_reader,
+            )
+        return results[CONFIG.name], run_addm, read_inventory
+
     def apply_main_with_test_paths(self, arguments):
         with patch.object(MODULE, "DEFAULT_APPLY_LOCK", self.lock_path), patch.object(
             MODULE, "EXECUTOR_STATE_DIRECTORY", self.state_directory
@@ -357,6 +407,159 @@ class ExecutorPersistentStateTests(unittest.TestCase):
         run_addm.assert_not_called()
         self.assertEqual(self.read_state().status, "READY")
         self.assertIsNone(self.read_guard())
+
+    def test_inventory_v2_apply_rechecks_identity_at_each_stage(self):
+        self.initialize()
+        result, run_addm, read_inventory = self.apply_with_inventory(
+            [NETWORKS, NETWORKS, NETWORKS, NETWORKS],
+            [
+                make_state(),
+                make_state(),
+                make_state(),
+                make_state(members={"vmenet0", "vlan2"}),
+            ],
+        )
+
+        self.assertEqual(result.status, "APPLIED")
+        self.assertEqual(read_inventory.call_count, 4)
+        run_addm.assert_called_once_with("bridge100", "vlan2")
+        self.assertIsNone(self.read_guard())
+
+    def test_inventory_wait_before_discovery_does_not_change_executor_state(self):
+        self.initialize()
+        state_before = self.state_file.read_bytes()
+        result, run_addm, read_inventory = self.apply_with_inventory(
+            [MODULE.InventoryWait("inventory is stale")],
+            [],
+        )
+
+        self.assertEqual(result.status, "SKIPPED")
+        self.assertEqual(result.plan_action, "WAIT")
+        self.assertEqual(self.state_file.read_bytes(), state_before)
+        self.assertIsNone(self.read_guard())
+        self.assertEqual(read_inventory.call_count, 1)
+        run_addm.assert_not_called()
+
+    def test_inventory_apply_cannot_bypass_ready_state_transaction_guard(self):
+        self.initialize()
+        self.create_guard("previous Inventory transaction")
+        policy = MODULE.InventoryPolicy(
+            self.owner_uid,
+            MODULE.INVENTORY_PATH,
+            60,
+            schema_version=2,
+            allowed_networks=NETWORKS,
+        )
+        planning_reader = MODULE.make_inventory_planning_state_reader(
+            policy, [CONFIG]
+        )
+        with patch.object(MODULE, "read_inventory") as read_inventory, patch.object(
+            MODULE, "run_ifconfig_addm"
+        ) as run_addm:
+            results = MODULE.apply_networks(
+                [CONFIG],
+                [],
+                self.lock_path,
+                self.state_directory,
+                self.parent_directory,
+                self.owner_uid,
+                self.owner_gid,
+                planning_state_reader=planning_reader,
+            )
+
+        self.assertEqual(results[CONFIG.name].status, "ABORTED")
+        self.assertIn("transaction guard is present", results[CONFIG.name].reason)
+        read_inventory.assert_not_called()
+        run_addm.assert_not_called()
+
+    def test_inventory_identity_change_during_prevalidation_aborts_before_guard(self):
+        self.initialize()
+        changed_inventory = {UUID_A: {"aa:bb:cc:dd:ee:02"}}
+        result, run_addm, read_inventory = self.apply_with_inventory(
+            [NETWORKS, changed_inventory],
+            [make_state()],
+        )
+
+        self.assertEqual(result.status, "ABORTED")
+        self.assertIn("inventory identity changed", result.reason)
+        self.assertEqual(read_inventory.call_count, 2)
+        self.assertEqual(self.read_state().status, "READY")
+        self.assertIsNone(self.read_guard())
+        run_addm.assert_not_called()
+
+    def test_inventory_identity_change_after_guard_prevents_ifconfig(self):
+        self.initialize()
+        changed_inventory = {UUID_A: {"aa:bb:cc:dd:ee:02"}}
+        result, run_addm, read_inventory = self.apply_with_inventory(
+            [NETWORKS, NETWORKS, changed_inventory],
+            [make_state(), make_state()],
+        )
+
+        self.assertEqual(result.status, "ABORTED")
+        self.assertIn("after guard persistence", result.reason)
+        self.assertEqual(read_inventory.call_count, 3)
+        self.assertEqual(self.read_state().status, "READY")
+        self.assertIsNone(self.read_guard())
+        run_addm.assert_not_called()
+
+    def test_inventory_wait_after_guard_is_nonmutating_wait(self):
+        self.initialize()
+        result, run_addm, read_inventory = self.apply_with_inventory(
+            [
+                NETWORKS,
+                NETWORKS,
+                MODULE.InventoryWait("inventory became stale"),
+            ],
+            [make_state(), make_state()],
+        )
+
+        self.assertEqual(result.status, "SKIPPED")
+        self.assertEqual(result.plan_action, "WAIT")
+        self.assertIn("after guard persistence", result.reason)
+        self.assertEqual(read_inventory.call_count, 3)
+        self.assertEqual(self.read_state().status, "READY")
+        self.assertIsNone(self.read_guard())
+        run_addm.assert_not_called()
+
+    def test_inventory_failure_after_ifconfig_inhibits_and_preserves_guard(self):
+        self.initialize()
+        result, run_addm, read_inventory = self.apply_with_inventory(
+            [
+                NETWORKS,
+                NETWORKS,
+                NETWORKS,
+                MODULE.InventoryWait("inventory collection incomplete"),
+            ],
+            [
+                make_state(),
+                make_state(),
+                make_state(),
+            ],
+            command_result=subprocess.CompletedProcess(
+                args=[], returncode=0, stdout="", stderr=""
+            ),
+        )
+
+        self.assertEqual(result.status, "UNVERIFIED")
+        self.assertIn("post-execution", result.reason)
+        self.assertEqual(read_inventory.call_count, 4)
+        self.assertEqual(self.read_state().status, "INHIBITED")
+        self.assertIsNotNone(self.read_guard())
+        run_addm.assert_called_once_with("bridge100", "vlan2")
+
+    def test_v2_allowlist_mismatch_blocks_and_persistently_inhibits(self):
+        self.initialize()
+        result, run_addm, read_inventory = self.apply_with_inventory(
+            [{UUID_A: {"aa:bb:cc:dd:ee:02"}}],
+            [],
+        )
+
+        self.assertEqual(result.status, "SKIPPED")
+        self.assertEqual(result.plan_action, "BLOCK")
+        self.assertEqual(read_inventory.call_count, 1)
+        self.assertEqual(self.read_state().status, "INHIBITED")
+        self.assertIsNone(self.read_guard())
+        run_addm.assert_not_called()
 
     def test_wait_and_noop_leave_state_file_unchanged(self):
         for plan_state in (

@@ -167,6 +167,8 @@ class InventoryPolicy:
     collector_uid: int
     inventory_path: Path
     maximum_age_seconds: int
+    schema_version: int = 1
+    allowed_networks: Optional[Dict[str, Set[str]]] = None
 
 
 class InventoryWait(Exception):
@@ -174,6 +176,10 @@ class InventoryWait(Exception):
 
 
 class InventoryBlocked(Exception):
+    pass
+
+
+class InventoryIdentityChanged(Exception):
     pass
 
 
@@ -785,6 +791,60 @@ def read_inventory_planning_state(networks):
     return networks, snapshot, discovery
 
 
+def _inventory_identity_fingerprint(networks):
+    return tuple(
+        sorted(
+            (host_net_uuid, tuple(sorted(macs)))
+            for host_net_uuid, macs in networks.items()
+        )
+    )
+
+
+def validate_inventory_policy_match(policy, networks, configs):
+    if policy.schema_version != 2 or policy.allowed_networks is None:
+        raise InventoryBlocked(
+            "Inventory Apply requires a schema-version-2 allowlist policy"
+        )
+    if any(
+        config.host_net_uuid not in policy.allowed_networks
+        for config in configs
+    ):
+        raise InventoryBlocked(
+            "configured network UUID is not present in inventory policy allowed_networks"
+        )
+    if networks != policy.allowed_networks:
+        raise InventoryBlocked(
+            "inventory UUID/MAC mapping does not exactly match "
+            "policy allowed_networks"
+        )
+
+
+def make_inventory_planning_state_reader(policy, configs):
+    initial_identity = None
+
+    def read_inventory_state(vm_directories, current_configs):
+        nonlocal initial_identity
+        networks = read_inventory(policy)
+        identity = _inventory_identity_fingerprint(networks)
+        if initial_identity is not None and identity != initial_identity:
+            raise InventoryIdentityChanged(
+                "inventory UUID/MAC mapping changed during Apply"
+            )
+        validate_inventory_policy_match(policy, networks, current_configs)
+        if initial_identity is None:
+            initial_identity = identity
+        return read_inventory_planning_state(networks)
+
+    def read_planning_state(vm_directories, current_configs):
+        return _read_consistent_planning_state_with_reader(
+            read_inventory_state,
+            vm_directories,
+            current_configs,
+        )
+
+    return read_planning_state
+
+
 def get_interface_indices():
     return {name: index for index, name in socket.if_nameindex()}
 
@@ -809,6 +869,19 @@ def relevant_interface_names(configs, snapshot, interface_indices):
 
 
 def read_consistent_planning_state(vm_directories, configs):
+    def read_direct_state(directories, _configs):
+        return read_planning_state(directories)
+
+    return _read_consistent_planning_state_with_reader(
+        read_direct_state,
+        vm_directories,
+        configs,
+    )
+
+
+def _read_consistent_planning_state_with_reader(
+    state_reader, vm_directories, configs
+):
     try:
         before_indices = get_interface_indices()
     except OSError as error:
@@ -816,7 +889,7 @@ def read_consistent_planning_state(vm_directories, configs):
         snapshot = InterfaceSnapshot(errors=[reason])
         return {}, snapshot, DiscoveryResult(matches={}, errors=[reason]), {}
 
-    networks, snapshot, discovery = read_planning_state(vm_directories)
+    networks, snapshot, discovery = state_reader(vm_directories, configs)
     try:
         after_indices = get_interface_indices()
     except OSError as error:
@@ -1001,24 +1074,25 @@ def load_inventory_policy(policy_path):
         os.close(descriptor)
 
     data = _decode_json(raw, "inventory policy")
-    expected_keys = {
+    base_keys = {
         "schema_version",
         "collector_uid",
         "inventory_path",
         "maximum_age_seconds",
     }
-    if not isinstance(data, dict) or set(data) != expected_keys:
-        raise InventoryBlocked("inventory policy has an invalid shape")
-
-    schema_version = data["schema_version"]
-    collector_uid = data["collector_uid"]
-    maximum_age_seconds = data["maximum_age_seconds"]
+    schema_version = data.get("schema_version") if isinstance(data, dict) else None
     if (
         isinstance(schema_version, bool)
         or not isinstance(schema_version, int)
-        or schema_version != 1
+        or schema_version not in {1, 2}
     ):
-        raise InventoryBlocked("inventory policy schema_version must be 1")
+        raise InventoryBlocked("inventory policy schema_version is unsupported")
+    expected_keys = base_keys | ({"allowed_networks"} if schema_version == 2 else set())
+    if not isinstance(data, dict) or set(data) != expected_keys:
+        raise InventoryBlocked("inventory policy has an invalid shape")
+
+    collector_uid = data["collector_uid"]
+    maximum_age_seconds = data["maximum_age_seconds"]
     if (
         isinstance(collector_uid, bool)
         or not isinstance(collector_uid, int)
@@ -1038,11 +1112,69 @@ def load_inventory_policy(policy_path):
         raise InventoryBlocked(
             f"inventory policy path must be {INVENTORY_PATH}"
         )
+    allowed_networks = None
+    if schema_version == 2:
+        allowed_networks = _validate_allowed_networks(data["allowed_networks"])
     return InventoryPolicy(
         collector_uid=collector_uid,
         inventory_path=INVENTORY_PATH,
         maximum_age_seconds=maximum_age_seconds,
+        schema_version=schema_version,
+        allowed_networks=allowed_networks,
     )
+
+
+def _validate_allowed_networks(value):
+    if not isinstance(value, list) or not value:
+        raise InventoryBlocked(
+            "inventory policy allowed_networks must be a non-empty array"
+        )
+    allowed_networks = {}
+    seen_macs = set()
+    for index, network in enumerate(value):
+        if not isinstance(network, dict) or set(network) != {"uuid", "macs"}:
+            raise InventoryBlocked(
+                f"inventory policy allowed_networks[{index}] has an invalid shape"
+            )
+        host_net_uuid = network["uuid"]
+        if (
+            not isinstance(host_net_uuid, str)
+            or not CANONICAL_UUID_PATTERN.fullmatch(host_net_uuid)
+            or normalize_uuid(host_net_uuid) != host_net_uuid
+        ):
+            raise InventoryBlocked(
+                f"inventory policy allowed_networks[{index}].uuid "
+                "must be a normalized UUID"
+            )
+        if host_net_uuid in allowed_networks:
+            raise InventoryBlocked(
+                f"inventory policy contains duplicate UUID {host_net_uuid}"
+            )
+        macs = network["macs"]
+        if not isinstance(macs, list) or not macs:
+            raise InventoryBlocked(
+                f"inventory policy allowed_networks[{index}].macs "
+                "must be a non-empty array"
+            )
+        normalized_macs = set()
+        for mac in macs:
+            if (
+                not isinstance(mac, str)
+                or not MAC_PATTERN.fullmatch(mac)
+                or mac != mac.lower()
+            ):
+                raise InventoryBlocked(
+                    f"inventory policy allowed_networks[{index}] contains "
+                    "a non-normalized MAC"
+                )
+            if mac in seen_macs:
+                raise InventoryBlocked(
+                    f"inventory policy contains duplicate MAC {mac}"
+                )
+            seen_macs.add(mac)
+            normalized_macs.add(mac)
+        allowed_networks[host_net_uuid] = normalized_macs
+    return allowed_networks
 
 
 def _validate_inventory_directories(collector_uid):
@@ -2109,6 +2241,7 @@ def apply_networks(
     state_parent_directory=None,
     state_owner_uid=None,
     state_owner_gid=None,
+    planning_state_reader=None,
 ):
     results = {}
     state_directory = state_directory or EXECUTOR_STATE_DIRECTORY
@@ -2119,6 +2252,12 @@ def apply_networks(
     state_owner_gid = ROOT_GID if state_owner_gid is None else state_owner_gid
     state_in_progress = False
     guard_active = False
+    planning_state_reader = (
+        planning_state_reader or read_consistent_planning_state
+    )
+
+    def read_planning_state():
+        return planning_state_reader(vm_directories, configs)
 
     def persist_state(status, reason, expected_current_status=None):
         _persist_executor_state(
@@ -2181,9 +2320,61 @@ def apply_networks(
                     f"required before another Apply ({current_guard.reason})"
                 )
 
-            networks, snapshot, discovery, interface_indices = (
-                read_consistent_planning_state(vm_directories, configs)
-            )
+            try:
+                (
+                    networks,
+                    snapshot,
+                    discovery,
+                    interface_indices,
+                ) = read_planning_state()
+            except InventoryWait as error:
+                return {
+                    config.name: ExecutionResult(
+                        "SKIPPED",
+                        f"inventory is unavailable: {error}",
+                        plan_action="WAIT",
+                    )
+                    for config in configs
+                }
+            except InventoryIdentityChanged as error:
+                return {
+                    config.name: ExecutionResult(
+                        "ABORTED",
+                        f"inventory identity changed before Apply: {error}",
+                        plan_action="ADD",
+                    )
+                    for config in configs
+                }
+            except InventoryBlocked as error:
+                reason = (
+                    "inventory was blocked before Apply: "
+                    f"{error}"
+                )
+                try:
+                    persist_state(
+                        "INHIBITED",
+                        reason,
+                        expected_current_status="READY",
+                    )
+                except ExecutorStateError as persist_error:
+                    reason += (
+                        "; persistent inhibition could not be stored: "
+                        f"{persist_error}"
+                    )
+                    return {
+                        config.name: ExecutionResult(
+                            "ABORTED", reason, plan_action="BLOCK"
+                        )
+                        for config in configs
+                    }
+                return {
+                    config.name: ExecutionResult(
+                        "SKIPPED",
+                        f"{reason}; persistent inhibition recorded",
+                        plan_action="BLOCK",
+                    )
+                    for config in configs
+                }
             initial_plans = [
                 plan_network(config, networks, discovery, snapshot)
                 for config in configs
@@ -2255,7 +2446,7 @@ def apply_networks(
                         current_discovery,
                         current_interface_indices,
                     ) = (
-                        read_consistent_planning_state(vm_directories, configs)
+                        read_planning_state()
                     )
                     current_plan = plan_network(
                         config,
@@ -2305,6 +2496,38 @@ def apply_networks(
                             "ADD",
                         )
                         continue
+                except InventoryWait as error:
+                    results[config.name] = ExecutionResult(
+                        "SKIPPED",
+                        f"inventory became unavailable before Apply: {error}",
+                        bridge,
+                        "WAIT",
+                    )
+                    continue
+                except InventoryIdentityChanged as error:
+                    results[config.name] = ExecutionResult(
+                        "ABORTED",
+                        f"inventory identity changed before Apply: {error}",
+                        bridge,
+                        "ADD",
+                    )
+                    continue
+                except InventoryBlocked as error:
+                    reason, persisted = inhibit_after_block(
+                        "Inventory BLOCK during pre-Apply revalidation: "
+                        f"{error}"
+                    )
+                    state_in_progress = False
+                    results[config.name] = ExecutionResult(
+                        "SKIPPED" if persisted else "ABORTED",
+                        reason,
+                        bridge,
+                        "BLOCK",
+                    )
+                    mark_following_networks_aborted(
+                        configs, config_index + 1, results
+                    )
+                    break
                 except (OSError, ValueError) as error:
                     results[config.name] = ExecutionResult(
                         "ABORTED",
@@ -2364,7 +2587,7 @@ def apply_networks(
                         final_snapshot,
                         final_discovery,
                         final_interface_indices,
-                    ) = read_consistent_planning_state(vm_directories, configs)
+                    ) = read_planning_state()
                     final_plan = plan_network(
                         config,
                         final_networks,
@@ -2414,6 +2637,39 @@ def apply_networks(
                             "ADD",
                         )
                         continue
+                except InventoryWait as error:
+                    results[config.name] = ExecutionResult(
+                        "SKIPPED",
+                        f"inventory became unavailable after guard persistence: {error}",
+                        bridge,
+                        "WAIT",
+                    )
+                    continue
+                except InventoryIdentityChanged as error:
+                    results[config.name] = ExecutionResult(
+                        "ABORTED",
+                        f"inventory identity changed after guard persistence: "
+                        f"{error}",
+                        bridge,
+                        "ADD",
+                    )
+                    continue
+                except InventoryBlocked as error:
+                    reason, persisted = inhibit_after_block(
+                        "Inventory BLOCK during final pre-Apply revalidation: "
+                        f"{error}"
+                    )
+                    state_in_progress = False
+                    results[config.name] = ExecutionResult(
+                        "SKIPPED" if persisted else "ABORTED",
+                        reason,
+                        bridge,
+                        "BLOCK",
+                    )
+                    mark_following_networks_aborted(
+                        configs, config_index + 1, results
+                    )
+                    break
                 except (OSError, ValueError) as error:
                     results[config.name] = ExecutionResult(
                         "ABORTED",
@@ -2466,14 +2722,32 @@ def apply_networks(
                     )
                     break
 
-                (
-                    verified_networks,
-                    verified_snapshot,
-                    verified_discovery,
-                    verified_interface_indices,
-                ) = (
-                    read_consistent_planning_state(vm_directories, configs)
-                )
+                try:
+                    (
+                        verified_networks,
+                        verified_snapshot,
+                        verified_discovery,
+                        verified_interface_indices,
+                    ) = read_planning_state()
+                except (
+                    InventoryWait,
+                    InventoryBlocked,
+                    InventoryIdentityChanged,
+                    OSError,
+                    ValueError,
+                ) as error:
+                    reason = inhibit_after_failure(
+                        f"post-execution discovery/Inventory revalidation failed: "
+                        f"{error}"
+                    )
+                    state_in_progress = False
+                    results[config.name] = ExecutionResult(
+                        "UNVERIFIED", reason, bridge, "ADD"
+                    )
+                    mark_following_networks_aborted(
+                        configs, config_index + 1, results
+                    )
+                    break
                 verified_plan = plan_network(
                     config,
                     verified_networks,
@@ -2671,7 +2945,7 @@ def main(argv=None):
     parser.add_argument(
         "--inventory-policy",
         type=Path,
-        help="root-managed policy for reading the user-owned UTM inventory",
+        help="root-managed policy for reading and optionally authorizing the inventory",
     )
     state_action = parser.add_mutually_exclusive_group()
     state_action.add_argument(
@@ -2747,10 +3021,8 @@ def main(argv=None):
 
     if args.inventory_policy is not None and args.vm_directories:
         parser.error("--vm-dir and --inventory-policy are mutually exclusive")
-    if args.inventory_policy is not None and args.apply:
-        parser.error("--inventory-policy is available only with --dry-run")
-    if args.inventory_policy is not None and not args.dry_run:
-        parser.error("--inventory-policy requires --dry-run")
+    if args.inventory_policy is not None and not (args.dry_run or args.apply):
+        parser.error("--inventory-policy requires --dry-run or --apply")
     if args.config is not None and not (args.dry_run or args.apply):
         parser.error("--config requires --dry-run or --apply")
     if (args.dry_run or args.apply) and args.config is None:
@@ -2762,7 +3034,7 @@ def main(argv=None):
     if args.inventory_policy is not None:
         if os.geteuid() != ROOT_UID:
             print(
-                "DRY-RUN: --inventory-policy requires root privileges",
+                "Inventory mode: --inventory-policy requires root privileges",
                 file=sys.stderr,
             )
             return 4
@@ -2786,6 +3058,13 @@ def main(argv=None):
                 file=sys.stderr,
             )
             return 3
+        if args.apply and inventory_policy.schema_version != 2:
+            print(
+                "BLOCK: Inventory Apply requires a schema-version-2 "
+                "allowlist policy",
+                file=sys.stderr,
+            )
+            return 3
 
     if args.apply:
         if os.geteuid() != 0:
@@ -2804,8 +3083,32 @@ def main(argv=None):
             parser.error(str(error))
 
         if inventory_policy is not None:
+            if args.apply:
+                if len(configs) != 1:
+                    print(
+                        "BLOCK: Inventory Apply is restricted to exactly "
+                        "one configured network",
+                        file=sys.stderr,
+                    )
+                    return 3
+                planning_state_reader = make_inventory_planning_state_reader(
+                    inventory_policy, configs
+                )
+                results = apply_networks(
+                    configs,
+                    vm_directories,
+                    planning_state_reader=planning_state_reader,
+                )
+                for config in configs:
+                    print(format_execution(config, results[config.name]))
+                return apply_exit_code(results)
+
             try:
                 networks = read_inventory(inventory_policy)
+                if inventory_policy.schema_version == 2:
+                    validate_inventory_policy_match(
+                        inventory_policy, networks, configs
+                    )
             except InventoryWait as error:
                 results = [
                     PlanResult("WAIT", f"inventory is unavailable: {error}")
