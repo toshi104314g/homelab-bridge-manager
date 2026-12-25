@@ -851,6 +851,46 @@ class InventoryTemplateTests(unittest.TestCase):
         self.assertEqual(daemon["StartInterval"], 30)
         self.assertEqual(agent["StartInterval"], 15)
 
+    def test_auto_apply_template_is_separate_and_shares_daemon_label(self):
+        launchd_dir = SCRIPT_PATH.parents[0] / "launchd"
+        dry_run_path = launchd_dir / (
+            "com.toshi104314g.homelab-bridge-manager.plist.template"
+        )
+        auto_apply_path = launchd_dir / (
+            "com.toshi104314g.homelab-bridge-manager.auto-apply.plist.template"
+        )
+        with dry_run_path.open("rb") as file:
+            dry_run = plistlib.load(file)
+        with auto_apply_path.open("rb") as file:
+            auto_apply = plistlib.load(file)
+
+        arguments = auto_apply["ProgramArguments"]
+        self.assertEqual(auto_apply["Label"], dry_run["Label"])
+        self.assertEqual(auto_apply["UserName"], "root")
+        self.assertEqual(arguments[:2], ["/usr/bin/python3", "-I"])
+        self.assertEqual(arguments[-1], "--auto-apply")
+        self.assertIn(
+            "/Library/HomelabBridgeManager/inventory-policy.json",
+            arguments,
+        )
+        self.assertIn(
+            "/Library/HomelabBridgeManager/networks.json",
+            arguments,
+        )
+        self.assertNotIn("--dry-run", arguments)
+        self.assertNotIn("--apply", arguments)
+        self.assertEqual(auto_apply["StartInterval"], 30)
+        self.assertTrue(auto_apply["RunAtLoad"])
+        self.assertFalse(auto_apply["KeepAlive"])
+        self.assertEqual(
+            auto_apply["StandardOutPath"],
+            "/Library/Logs/HomelabBridgeManager/stdout.log",
+        )
+        self.assertEqual(
+            auto_apply["StandardErrorPath"],
+            "/Library/Logs/HomelabBridgeManager/stderr.log",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -138,6 +138,33 @@ sudo /usr/bin/python3 -I \
 
 `launchd/com.toshi104314g.homelab-bridge-manager.plist.template` is a system-domain LaunchDaemon template. It runs `/usr/bin/python3 -I` as root at load and every 30 seconds. It uses `--inventory-policy`, `--config`, and `--dry-run`; it does not use `--vm-dir` or enable `--apply`. The daemon reads network identity only from the fixed user-owned inbox, while it continues to read bridge/FDB state from macOS. Keep `networks.json` restricted to the single `Mgmt-LAN1` network until expansion has been separately tested.
 
+## Automatic Apply authorization (Phase 7C.2)
+
+The separate `launchd/com.toshi104314g.homelab-bridge-manager.auto-apply.plist.template` invokes `--auto-apply` every 30 seconds. It uses the same service Label as the Dry Run LaunchDaemon, so install or register **only one** of those templates at a time. The existing Dry Run template remains unchanged and is the default; adding the auto-Apply template does not install or activate it.
+
+Automatic network changes require both a loaded LaunchDaemon and an explicit root-managed authorization at `/Library/HomelabBridgeManager/state/auto-apply-authorization.json` (`root:wheel`, mode `600`). The authorization records the enable time, audit reason, and stable SHA-256 fingerprints of the approved Policy and `networks.json`. Changes to JSON formatting or key/list ordering do not invalidate approval, but semantic Policy or network configuration changes block auto-Apply and persist executor inhibition. Removing the authorization does not change executor state, the transaction guard, VLAN interfaces, or bridge membership.
+
+After initializing Executor state and confirming a fresh, correct inventory and Dry Run, an administrator can inspect or change authorization explicitly:
+
+```sh
+sudo /usr/bin/python3 -I \
+  /Library/HomelabBridgeManager/homelab-bridge-manager.py \
+  --auto-status
+
+sudo /usr/bin/python3 -I \
+  /Library/HomelabBridgeManager/homelab-bridge-manager.py \
+  --auto-enable "Phase 7C: approved Mgmt-LAN1 automatic Apply"
+
+# Stop future automatic Apply runs; an in-progress Apply is not killed.
+sudo /usr/bin/python3 -I \
+  /Library/HomelabBridgeManager/homelab-bridge-manager.py \
+  --auto-disable "maintenance window"
+```
+
+`--auto-enable` requires root, `READY`, no transaction guard, a valid schema-v2 allowlist Policy, exactly one configured network, and the shared Apply lock. It only records authorization and never changes networking. `--auto-disable` waits for the shared lock and removes only the authorization file; it is allowed while the executor is `INHIBITED`. `--auto-apply` skips without network changes when authorization is absent, rechecks the approved fingerprints on every run, and otherwise delegates to the existing guarded Executor. It never initializes state, clears inhibition, or removes a transaction guard. Keep automatic Apply disabled until the separate real-machine validation phases are approved and complete.
+
+After a fingerprint mismatch or invalid authorization inhibits the Executor, correcting the file alone does not resume operation. An administrator must inspect the current network and Dry Run, use the existing `--clear-inhibit` recovery procedure, and explicitly run `--auto-enable` again to record approval for the corrected inputs.
+
 The job writes stdout and stderr separately under `/Library/Logs/HomelabBridgeManager`. Create the directory as `root:wheel` mode `750` and the log files as `root:wheel` mode `640`. `launchd/com.toshi104314g.homelab-bridge-manager.newsyslog.conf` supplies size-based `newsyslog` rotation: rotate each log at 1 MiB, keep at most five compressed (`gzip`) archives, and do not signal a process. This bounds normal retained log use to approximately 12 MiB across both active files and their archives, excluding brief rotation overhead. macOS `newsyslog` periodically checks the size; a log can temporarily exceed the threshold between checks.
 
 The original Phase 7A system LaunchDaemon was tested with direct UTM discovery, then booted out and disabled after TCC denied access. Keep it disabled. The updated inbox-based LaunchDaemon and LaunchAgent templates are not installed or registered by the project.

@@ -391,6 +391,50 @@ class DynamicPolicyTests(unittest.TestCase):
         self.assertEqual(inventory_reader.call_count, 3)
         run_addm.assert_not_called()
 
+    def test_wait_with_policy_change_during_final_discovery_reports_block(self):
+        def change_policy_and_wait(read_count):
+            if read_count == 3:
+                policy = self.policy_document()
+                policy["maximum_age_seconds"] = 59
+                self.write_policy(policy)
+                raise MODULE.InventoryWait("inventory became stale")
+
+        result, run_addm, _ = self.run_apply(change_policy_and_wait)
+
+        self.assertEqual(result.status, "SKIPPED")
+        self.assertEqual(result.plan_action, "BLOCK")
+        self.assertEqual(MODULE.apply_exit_code({CONFIG.name: result}), 3)
+        self.assertEqual(self.read_state().status, "INHIBITED")
+        self.assertIsNotNone(self.read_guard())
+        run_addm.assert_not_called()
+
+    def test_wait_with_policy_change_and_failed_inhibition_is_aborted(self):
+        def change_policy_and_wait(read_count):
+            if read_count == 3:
+                policy = self.policy_document()
+                policy["maximum_age_seconds"] = 59
+                self.write_policy(policy)
+                raise MODULE.InventoryWait("inventory became stale")
+
+        persist_executor_state = MODULE._persist_executor_state
+
+        def fail_inhibition(state, *args, **kwargs):
+            if state.status == "INHIBITED":
+                raise MODULE.ExecutorStateError("state storage unavailable")
+            return persist_executor_state(state, *args, **kwargs)
+
+        with patch.object(
+            MODULE, "_persist_executor_state", side_effect=fail_inhibition
+        ):
+            result, run_addm, _ = self.run_apply(change_policy_and_wait)
+
+        self.assertEqual(result.status, "ABORTED")
+        self.assertEqual(result.plan_action, "BLOCK")
+        self.assertEqual(MODULE.apply_exit_code({CONFIG.name: result}), 1)
+        self.assertEqual(self.read_state().status, "IN_PROGRESS")
+        self.assertIsNotNone(self.read_guard())
+        run_addm.assert_not_called()
+
     def test_policy_change_during_post_discovery_is_unverified_and_keeps_guard(self):
         def change_during_post_discovery(read_count):
             if read_count == 4:

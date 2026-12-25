@@ -6,6 +6,7 @@ import contextlib
 import datetime
 import errno
 import fcntl
+import hashlib
 import json
 import os
 import plistlib
@@ -34,6 +35,10 @@ EXECUTOR_STATE_PATH = EXECUTOR_STATE_DIRECTORY / "executor-state.json"
 EXECUTOR_STATE_MAX_BYTES = 16 * 1024
 TRANSACTION_GUARD_PATH = EXECUTOR_STATE_DIRECTORY / "transaction-guard.json"
 TRANSACTION_GUARD_MAX_BYTES = 16 * 1024
+AUTO_APPLY_AUTHORIZATION_PATH = (
+    EXECUTOR_STATE_DIRECTORY / "auto-apply-authorization.json"
+)
+AUTO_APPLY_AUTHORIZATION_MAX_BYTES = 16 * 1024
 DEFAULT_APPLY_LOCK = Path("/var/run/homelab-bridge-manager.lock")
 IFCONFIG_TIMEOUT_SECONDS = 10
 APPLY_TIMEOUT_SECONDS = 5
@@ -160,6 +165,14 @@ class ExecutorState:
 @dataclass(frozen=True)
 class TransactionGuard:
     created_at: str
+    reason: str
+
+
+@dataclass(frozen=True)
+class AutoApplyAuthorization:
+    enabled_at: str
+    policy_fingerprint: str
+    config_fingerprint: str
     reason: str
 
 
@@ -851,6 +864,23 @@ def network_config_fingerprint(configs):
             for config in configs
         )
     )
+
+
+def stable_fingerprint(value):
+    payload = json.dumps(
+        value,
+        ensure_ascii=True,
+        separators=(",", ":"),
+    ).encode("utf-8")
+    return f"sha256:{hashlib.sha256(payload).hexdigest()}"
+
+
+def inventory_policy_digest(policy):
+    return stable_fingerprint(inventory_policy_fingerprint(policy))
+
+
+def network_config_digest(configs):
+    return stable_fingerprint(network_config_fingerprint(configs))
 
 
 def make_inventory_configuration_revalidator(
@@ -1578,14 +1608,17 @@ def verify_post_execution_fingerprint(before, after, config):
 
 
 @contextlib.contextmanager
-def exclusive_apply_lock(lock_path=None):
+def exclusive_apply_lock(lock_path=None, wait=False):
     lock_path = lock_path or DEFAULT_APPLY_LOCK
     descriptor = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
     locked = False
     try:
         os.fchmod(descriptor, 0o600)
         try:
-            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            operation = fcntl.LOCK_EX
+            if not wait:
+                operation |= fcntl.LOCK_NB
+            fcntl.flock(descriptor, operation)
             locked = True
         except OSError as error:
             raise LockUnavailable(f"could not acquire apply lock: {error}") from error
@@ -2025,6 +2058,7 @@ def _persist_state_document(
     if filename not in {
         EXECUTOR_STATE_PATH.name,
         TRANSACTION_GUARD_PATH.name,
+        AUTO_APPLY_AUTHORIZATION_PATH.name,
     }:
         os.close(directory_descriptor)
         raise ExecutorStateError("unsupported executor state filename")
@@ -2174,6 +2208,152 @@ def read_transaction_guard(
     return _read_transaction_guard_directory(
         state_directory, parent_directory, expected_uid, expected_gid
     )
+
+
+def _read_auto_apply_authorization_at(
+    directory_descriptor, expected_uid, expected_gid
+):
+    data = _read_state_document_at(
+        directory_descriptor,
+        AUTO_APPLY_AUTHORIZATION_PATH.name,
+        "auto-apply authorization",
+        AUTO_APPLY_AUTHORIZATION_MAX_BYTES,
+        expected_uid,
+        expected_gid,
+        allow_missing=True,
+    )
+    if data is None:
+        return None
+    expected_keys = {
+        "schema_version",
+        "enabled_at",
+        "policy_fingerprint",
+        "config_fingerprint",
+        "reason",
+    }
+    if not isinstance(data, dict) or set(data) != expected_keys:
+        raise ExecutorStateError("auto-apply authorization has an invalid shape")
+    schema_version = data["schema_version"]
+    if (
+        isinstance(schema_version, bool)
+        or not isinstance(schema_version, int)
+        or schema_version != 1
+    ):
+        raise ExecutorStateError(
+            "auto-apply authorization schema_version must be 1"
+        )
+    enabled_at = data["enabled_at"]
+    _validate_state_timestamp(enabled_at, "auto-apply authorization enabled_at")
+    policy_fingerprint = data["policy_fingerprint"]
+    config_fingerprint = data["config_fingerprint"]
+    for label, fingerprint in (
+        ("policy", policy_fingerprint),
+        ("config", config_fingerprint),
+    ):
+        if (
+            not isinstance(fingerprint, str)
+            or not re.fullmatch(r"sha256:[0-9a-f]{64}", fingerprint)
+        ):
+            raise ExecutorStateError(
+                f"auto-apply authorization {label} fingerprint is invalid"
+            )
+    reason = data["reason"]
+    _validate_state_reason(reason, "auto-apply authorization reason")
+    return AutoApplyAuthorization(
+        enabled_at,
+        policy_fingerprint,
+        config_fingerprint,
+        reason,
+    )
+
+
+def read_auto_apply_authorization(
+    state_directory=None,
+    parent_directory=None,
+    expected_uid=None,
+    expected_gid=None,
+):
+    state_directory = state_directory or EXECUTOR_STATE_DIRECTORY
+    parent_directory = parent_directory or HOMELAB_MANAGER_DIRECTORY
+    expected_uid = ROOT_UID if expected_uid is None else expected_uid
+    expected_gid = ROOT_GID if expected_gid is None else expected_gid
+    directory_descriptor = _open_executor_state_directory(
+        state_directory,
+        parent_directory,
+        False,
+        expected_uid,
+        expected_gid,
+    )
+    try:
+        return _read_auto_apply_authorization_at(
+            directory_descriptor, expected_uid, expected_gid
+        )
+    finally:
+        os.close(directory_descriptor)
+
+
+def _persist_auto_apply_authorization(
+    authorization,
+    state_directory=None,
+    parent_directory=None,
+    expected_uid=None,
+    expected_gid=None,
+):
+    state_directory = state_directory or EXECUTOR_STATE_DIRECTORY
+    parent_directory = parent_directory or HOMELAB_MANAGER_DIRECTORY
+    expected_uid = ROOT_UID if expected_uid is None else expected_uid
+    expected_gid = ROOT_GID if expected_gid is None else expected_gid
+    _persist_state_document(
+        {
+            "schema_version": 1,
+            "enabled_at": authorization.enabled_at,
+            "policy_fingerprint": authorization.policy_fingerprint,
+            "config_fingerprint": authorization.config_fingerprint,
+            "reason": authorization.reason,
+        },
+        AUTO_APPLY_AUTHORIZATION_PATH.name,
+        "auto-apply authorization",
+        AUTO_APPLY_AUTHORIZATION_MAX_BYTES,
+        state_directory,
+        parent_directory,
+        expected_uid,
+        expected_gid,
+    )
+
+
+def _remove_auto_apply_authorization(
+    state_directory=None,
+    parent_directory=None,
+    expected_uid=None,
+    expected_gid=None,
+):
+    state_directory = state_directory or EXECUTOR_STATE_DIRECTORY
+    parent_directory = parent_directory or HOMELAB_MANAGER_DIRECTORY
+    expected_uid = ROOT_UID if expected_uid is None else expected_uid
+    expected_gid = ROOT_GID if expected_gid is None else expected_gid
+    directory_descriptor = _open_executor_state_directory(
+        state_directory,
+        parent_directory,
+        False,
+        expected_uid,
+        expected_gid,
+    )
+    try:
+        try:
+            os.unlink(
+                AUTO_APPLY_AUTHORIZATION_PATH.name,
+                dir_fd=directory_descriptor,
+            )
+        except FileNotFoundError:
+            return False
+        os.fsync(directory_descriptor)
+        return True
+    except OSError as error:
+        raise ExecutorStateError(
+            f"could not durably remove auto-apply authorization: {error}"
+        ) from error
+    finally:
+        os.close(directory_descriptor)
 
 
 def _transaction_guard_exists(
@@ -2361,6 +2541,7 @@ def apply_networks(
     state_owner_gid=None,
     planning_state_reader=None,
     configuration_revalidator=None,
+    lock_already_held=False,
 ):
     results = {}
     state_directory = state_directory or EXECUTOR_STATE_DIRECTORY
@@ -2397,6 +2578,10 @@ def apply_networks(
         )
 
     def inhibit_after_failure(reason):
+        persisted_reason, _persisted = inhibit_after_failure_with_status(reason)
+        return persisted_reason
+
+    def inhibit_after_failure_with_status(reason):
         try:
             persist_state(
                 "INHIBITED",
@@ -2406,9 +2591,10 @@ def apply_networks(
         except ExecutorStateError as error:
             return (
                 f"{reason}; could not persist INHIBITED state, "
-                f"IN_PROGRESS remains fail-closed: {error}"
+                f"IN_PROGRESS remains fail-closed: {error}",
+                False,
             )
-        return reason
+        return reason, True
 
     def inhibit_after_block(reason):
         expected_status = "IN_PROGRESS" if state_in_progress else "READY"
@@ -2423,7 +2609,12 @@ def apply_networks(
         return reason, True
 
     try:
-        with exclusive_apply_lock(lock_path):
+        lock_context = (
+            contextlib.nullcontext()
+            if lock_already_held
+            else exclusive_apply_lock(lock_path)
+        )
+        with lock_context:
             current_state = read_executor_state(
                 state_directory,
                 state_parent_directory,
@@ -2982,24 +3173,32 @@ def apply_networks(
                         "Policy/configuration changed before READY finalization"
                     )
                 except InventoryBlocked as error:
-                    applied_configs = [
-                        config
-                        for config in configs
-                        if results.get(config.name)
-                        and results[config.name].status == "APPLIED"
-                    ]
-                    reason = inhibit_after_failure(
+                    reason, persisted = inhibit_after_failure_with_status(
                         "final Policy/configuration revalidation failed: "
                         f"{error}"
                     )
-                    if applied_configs:
-                        config = applied_configs[-1]
+                    affected_configs = [
+                        config for config in configs if config.name in results
+                    ]
+                    if affected_configs:
+                        config = affected_configs[-1]
                         previous = results[config.name]
+                        if not persisted:
+                            status = "ABORTED"
+                        elif previous.status == "APPLIED":
+                            status = "UNVERIFIED"
+                        elif (
+                            previous.status == "SKIPPED"
+                            or previous.plan_action == "WAIT"
+                        ):
+                            status = "SKIPPED"
+                        else:
+                            status = previous.status
                         results[config.name] = ExecutionResult(
-                            "UNVERIFIED",
+                            status,
                             reason,
                             previous.bridge,
-                            previous.plan_action,
+                            "BLOCK",
                         )
                     state_in_progress = False
 
@@ -3106,6 +3305,244 @@ def apply_networks(
     return results
 
 
+def _require_audit_reason(reason, operation):
+    if not isinstance(reason, str) or not any(
+        character.isprintable() and not character.isspace()
+        for character in reason
+    ):
+        raise ExecutorStateError(f"{operation} requires an audit reason")
+    return _safe_state_reason(reason)
+
+
+def load_auto_apply_inputs():
+    validate_root_controlled_file(
+        Path(__file__),
+        "manager script",
+        expected_mode=0o644,
+        expected_gid=ROOT_GID,
+    )
+    policy = load_inventory_policy(INVENTORY_POLICY_PATH)
+    if policy.schema_version != 2 or policy.allowed_networks is None:
+        raise InventoryBlocked(
+            "auto-apply requires a schema-version-2 allowlist policy"
+        )
+    validate_root_controlled_file(
+        NETWORK_CONFIG_PATH,
+        "configuration",
+        expected_mode=0o600,
+        expected_gid=ROOT_GID,
+    )
+    configs = load_network_config(NETWORK_CONFIG_PATH)
+    if len(configs) != 1:
+        raise InventoryBlocked(
+            "auto-apply is restricted to exactly one configured network"
+        )
+    if configs[0].host_net_uuid not in policy.allowed_networks:
+        raise InventoryBlocked(
+            "configured network UUID is not present in inventory policy"
+        )
+    return policy, configs
+
+
+def enable_auto_apply(reason):
+    reason = _require_audit_reason(reason, "--auto-enable")
+    with exclusive_apply_lock():
+        state = read_executor_state()
+        if state.status != "READY":
+            raise ExecutorStateError(
+                f"auto-apply requires READY state, found {state.status}"
+            )
+        if read_transaction_guard() is not None:
+            raise ExecutorStateError(
+                "auto-apply cannot be enabled while a transaction guard is present"
+            )
+        policy, configs = load_auto_apply_inputs()
+        revalidate = make_inventory_configuration_revalidator(
+            policy,
+            configs,
+            policy_path=INVENTORY_POLICY_PATH,
+            config_path=NETWORK_CONFIG_PATH,
+        )
+        revalidate()
+        authorization = AutoApplyAuthorization(
+            datetime.datetime.now(datetime.timezone.utc)
+            .isoformat(timespec="seconds")
+            .replace("+00:00", "Z"),
+            inventory_policy_digest(policy),
+            network_config_digest(configs),
+            reason,
+        )
+        _persist_auto_apply_authorization(authorization)
+        return authorization
+
+
+def disable_auto_apply(reason):
+    reason = _require_audit_reason(reason, "--auto-disable")
+    with exclusive_apply_lock(wait=True):
+        removed = _remove_auto_apply_authorization()
+    return removed, reason
+
+
+def auto_apply_status():
+    authorization = read_auto_apply_authorization()
+    if authorization is None:
+        print("AUTO-APPLY: DISABLED (authorization absent)")
+        return 0
+    policy, configs = load_auto_apply_inputs()
+    policy_matches = (
+        inventory_policy_digest(policy) == authorization.policy_fingerprint
+    )
+    config_matches = (
+        network_config_digest(configs) == authorization.config_fingerprint
+    )
+    print(
+        "AUTO-APPLY: "
+        f"{'ENABLED' if policy_matches and config_matches else 'STALE'} "
+        f"(enabled_at={authorization.enabled_at}; reason={authorization.reason})"
+    )
+    if not policy_matches:
+        print("AUTO-APPLY: authorized Policy fingerprint does not match")
+    if not config_matches:
+        print("AUTO-APPLY: authorized networks.json fingerprint does not match")
+    return 0 if policy_matches and config_matches else 3
+
+
+def _record_auto_apply_inhibition(reason):
+    try:
+        state = read_executor_state()
+        guard = read_transaction_guard()
+        if state.status == "INHIBITED":
+            return "persistent inhibition is already active", True
+        if state.status != "READY":
+            return (
+                f"executor state is {state.status}; inhibition was not changed",
+                False,
+            )
+        if guard is not None:
+            return "transaction guard is present; inhibition was not changed", False
+        _persist_executor_state(
+            _make_executor_state(
+                "INHIBITED",
+                f"auto-apply authorization/precondition failed: {reason}",
+            ),
+            EXECUTOR_STATE_DIRECTORY,
+            HOMELAB_MANAGER_DIRECTORY,
+            ROOT_UID,
+            ROOT_GID,
+            expected_current_status="READY",
+        )
+    except (OSError, ValueError, ExecutorStateError) as error:
+        return f"could not persist INHIBITED state: {error}", False
+    return "persistent inhibition recorded", True
+
+
+def run_auto_apply():
+    try:
+        with exclusive_apply_lock():
+            try:
+                authorization = read_auto_apply_authorization()
+            except ExecutorStateError as error:
+                reason, persisted = _record_auto_apply_inhibition(str(error))
+                if persisted:
+                    print(
+                        f"BLOCK: auto-apply authorization is invalid: {error}; "
+                        f"{reason}",
+                        file=sys.stderr,
+                    )
+                    return 3
+                print(
+                    f"ABORTED: auto-apply authorization is invalid: {error}; "
+                    f"{reason}",
+                    file=sys.stderr,
+                )
+                return 1
+            if authorization is None:
+                print("AUTO-APPLY: SKIPPED (authorization absent)")
+                return 0
+
+            state = read_executor_state()
+            if state.status != "READY":
+                print(
+                    "ABORTED: auto-apply requires READY state; "
+                    f"found {state.status}",
+                    file=sys.stderr,
+                )
+                return 1
+            if read_transaction_guard() is not None:
+                print(
+                    "ABORTED: transaction guard is present; "
+                    "administrator action is required",
+                    file=sys.stderr,
+                )
+                return 1
+
+            try:
+                policy, configs = load_auto_apply_inputs()
+                if (
+                    inventory_policy_digest(policy)
+                    != authorization.policy_fingerprint
+                ):
+                    raise InventoryBlocked(
+                        "current Policy differs from the authorized fingerprint"
+                    )
+                if (
+                    network_config_digest(configs)
+                    != authorization.config_fingerprint
+                ):
+                    raise InventoryBlocked(
+                        "current networks.json differs from the authorized fingerprint"
+                    )
+            except (InventoryBlocked, OSError, ValueError, RecursionError) as error:
+                reason, persisted = _record_auto_apply_inhibition(str(error))
+                if persisted:
+                    print(
+                        f"BLOCK: auto-apply precondition failed: {error}; {reason}",
+                        file=sys.stderr,
+                    )
+                    return 3
+                print(
+                    f"ABORTED: auto-apply precondition failed: {error}; {reason}",
+                    file=sys.stderr,
+                )
+                return 1
+
+            configuration_revalidator = (
+                make_inventory_configuration_revalidator(
+                    policy,
+                    configs,
+                    policy_path=INVENTORY_POLICY_PATH,
+                    config_path=NETWORK_CONFIG_PATH,
+                )
+            )
+            planning_state_reader = make_inventory_planning_state_reader(
+                policy,
+                configs,
+                configuration_revalidator=configuration_revalidator,
+            )
+            results = apply_networks(
+                configs,
+                [],
+                planning_state_reader=planning_state_reader,
+                configuration_revalidator=configuration_revalidator,
+                lock_already_held=True,
+            )
+            for config in configs:
+                print(format_execution(config, results[config.name]))
+            return apply_exit_code(results)
+    except (
+        InventoryBlocked,
+        LockUnavailable,
+        OSError,
+        ValueError,
+        ExecutorStateError,
+    ) as error:
+        print(
+            f"ABORTED: auto-apply could not safely execute: {error}",
+            file=sys.stderr,
+        )
+        return 1
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", type=Path, help="network planner JSON configuration")
@@ -3119,6 +3556,11 @@ def main(argv=None):
         "--apply",
         action="store_true",
         help="apply safe VLAN additions (requires root)",
+    )
+    execution_mode.add_argument(
+        "--auto-apply",
+        action="store_true",
+        help="apply only when explicitly authorized by --auto-enable (requires root)",
     )
     parser.add_argument(
         "--vm-dir",
@@ -3151,8 +3593,56 @@ def main(argv=None):
         metavar="REASON",
         help="manually clear inhibition and transaction guard with an audit reason",
     )
+    state_action.add_argument(
+        "--auto-status",
+        action="store_true",
+        help="show the automatic Apply authorization status",
+    )
+    state_action.add_argument(
+        "--auto-enable",
+        metavar="REASON",
+        help="authorize automatic Apply for the current Policy and config",
+    )
+    state_action.add_argument(
+        "--auto-disable",
+        metavar="REASON",
+        help="remove automatic Apply authorization",
+    )
     args = parser.parse_args(argv)
-    if args.state_status or args.state_init or args.clear_inhibit is not None:
+    if args.auto_apply:
+        if (
+            args.state_status
+            or args.state_init
+            or args.clear_inhibit is not None
+            or args.auto_status
+            or args.auto_enable is not None
+            or args.auto_disable is not None
+            or (
+                args.config is not None
+                and args.config != NETWORK_CONFIG_PATH
+            )
+            or args.dry_run
+            or args.apply
+            or args.vm_directories
+            or (
+                args.inventory_policy is not None
+                and args.inventory_policy != INVENTORY_POLICY_PATH
+            )
+        ):
+            parser.error("--auto-apply cannot be combined with other options")
+        if os.geteuid() != ROOT_UID:
+            print("AUTO-APPLY: --auto-apply requires root privileges", file=sys.stderr)
+            return 4
+        return run_auto_apply()
+
+    if (
+        args.state_status
+        or args.state_init
+        or args.clear_inhibit is not None
+        or args.auto_status
+        or args.auto_enable is not None
+        or args.auto_disable is not None
+    ):
         if (
             args.config is not None
             or args.dry_run
@@ -3160,9 +3650,19 @@ def main(argv=None):
             or args.vm_directories
             or args.inventory_policy is not None
         ):
-            parser.error("Executor state commands cannot be combined with planner options")
+            parser.error("state and authorization commands cannot be combined with planner options")
         if os.geteuid() != ROOT_UID:
-            print("EXECUTOR STATE: administrative commands require root", file=sys.stderr)
+            label = (
+                "AUTO-APPLY"
+                if args.auto_status
+                or args.auto_enable is not None
+                or args.auto_disable is not None
+                else "EXECUTOR STATE"
+            )
+            print(
+                f"{label}: administrative commands require root",
+                file=sys.stderr,
+            )
             return 4
         try:
             validate_root_controlled_file(
@@ -3171,6 +3671,25 @@ def main(argv=None):
                 expected_mode=0o644,
                 expected_gid=ROOT_GID,
             )
+            if args.auto_enable is not None:
+                authorization = enable_auto_apply(args.auto_enable)
+                print(
+                    "AUTO-APPLY: ENABLED "
+                    f"(enabled_at={authorization.enabled_at}; "
+                    f"reason={authorization.reason})"
+                )
+                return 0
+            if args.auto_disable is not None:
+                removed, reason = disable_auto_apply(args.auto_disable)
+                print(
+                    "AUTO-APPLY: DISABLED "
+                    f"(authorization {'removed' if removed else 'was absent'}; "
+                    f"reason={reason})"
+                )
+                return 0
+            if args.auto_status:
+                with exclusive_apply_lock():
+                    return auto_apply_status()
             with exclusive_apply_lock():
                 if args.state_status:
                     state = read_executor_state()
@@ -3202,8 +3721,21 @@ def main(argv=None):
                         "EXECUTOR STATE: inhibition and transaction guard "
                         "cleared to READY"
                     )
-        except (LockUnavailable, OSError, ValueError, ExecutorStateError) as error:
-            print(f"EXECUTOR STATE: BLOCKED: {error}", file=sys.stderr)
+        except (
+            InventoryBlocked,
+            LockUnavailable,
+            OSError,
+            ValueError,
+            ExecutorStateError,
+        ) as error:
+            label = (
+                "AUTO-APPLY"
+                if args.auto_status
+                or args.auto_enable is not None
+                or args.auto_disable is not None
+                else "EXECUTOR STATE"
+            )
+            print(f"{label}: BLOCKED: {error}", file=sys.stderr)
             return 3
         return 0
 
