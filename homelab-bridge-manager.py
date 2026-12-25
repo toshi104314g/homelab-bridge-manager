@@ -1627,10 +1627,11 @@ def verify_post_execution_fingerprint(before, after, config):
 
 
 @contextlib.contextmanager
-def exclusive_apply_lock(lock_path=None, wait=False):
+def exclusive_apply_lock(lock_path=None, wait=False, cleanup_errors=None):
     lock_path = lock_path or DEFAULT_APPLY_LOCK
     descriptor = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
     locked = False
+    active_error = None
     try:
         os.fchmod(descriptor, 0o600)
         try:
@@ -1642,10 +1643,34 @@ def exclusive_apply_lock(lock_path=None, wait=False):
         except OSError as error:
             raise LockUnavailable(f"could not acquire apply lock: {error}") from error
         yield
+    except BaseException as error:
+        active_error = error
+        raise
     finally:
+        errors = []
         if locked:
-            fcntl.flock(descriptor, fcntl.LOCK_UN)
-        os.close(descriptor)
+            try:
+                fcntl.flock(descriptor, fcntl.LOCK_UN)
+            except OSError as error:
+                errors.append(f"unlock failed: {error}")
+        try:
+            os.close(descriptor)
+        except OSError as error:
+            errors.append(f"close failed: {error}")
+        if errors:
+            detail = "; ".join(errors)
+            if active_error is not None:
+                try:
+                    print(
+                        f"APPLY LOCK: cleanup failed ({detail}); original error preserved",
+                        file=sys.stderr,
+                    )
+                except OSError as report_error:
+                    raise active_error from report_error
+            elif cleanup_errors is not None:
+                cleanup_errors.append(detail)
+            else:
+                raise OSError(f"apply lock cleanup failed: {detail}")
 
 
 def run_ifconfig_addm(bridge, interface):
@@ -3380,7 +3405,8 @@ def load_auto_apply_inputs():
 
 def enable_auto_apply(reason):
     reason = _require_audit_reason(reason, "--auto-enable")
-    with exclusive_apply_lock():
+    cleanup_errors = []
+    with exclusive_apply_lock(cleanup_errors=cleanup_errors):
         state = read_executor_state()
         if state.status != "READY":
             raise ExecutorStateError(
@@ -3451,7 +3477,13 @@ def enable_auto_apply(reason):
                     f"failed after commit: {error}",
                     file=sys.stderr,
                 )
-        return authorization
+    for detail in cleanup_errors:
+        print(
+            "AUTO-APPLY: ENABLED; authorization committed, "
+            f"but apply lock cleanup failed: {detail}",
+            file=sys.stderr,
+        )
+    return authorization
 
 
 def disable_auto_apply(reason):

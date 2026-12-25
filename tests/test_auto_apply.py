@@ -196,6 +196,170 @@ class AutoApplyTests(unittest.TestCase):
             self.owner_gid,
         )
 
+    @contextlib.contextmanager
+    def lock_fault(self, *, unlock=False, close=False, acquire=False):
+        real_open = os.open
+        real_close = os.close
+        real_flock = MODULE.fcntl.flock
+        lock_fds = set()
+        closed = []
+
+        def tracked_open(path, *args, **kwargs):
+            fd = real_open(path, *args, **kwargs)
+            if os.fspath(path) == str(self.lock_path):
+                lock_fds.add(fd)
+            return fd
+
+        def fault_flock(fd, operation):
+            if fd in lock_fds and operation == MODULE.fcntl.LOCK_UN and unlock:
+                raise OSError("injected unlock failure")
+            if fd in lock_fds and operation != MODULE.fcntl.LOCK_UN and acquire:
+                raise OSError("injected acquire failure")
+            return real_flock(fd, operation)
+
+        def fault_close(fd):
+            if fd in lock_fds:
+                closed.append(fd)
+                lock_fds.remove(fd)
+                real_close(fd)
+                if close:
+                    raise OSError("injected lock close failure")
+                return
+            return real_close(fd)
+
+        with patch.object(MODULE.os, "open", side_effect=tracked_open), patch.object(
+            MODULE.os, "close", side_effect=fault_close
+        ), patch.object(MODULE.fcntl, "flock", side_effect=fault_flock):
+            yield closed
+
+    def assert_committed_enable_lock_fault(self, *, unlock=False, close=False):
+        self.initialize()
+        output, errors = io.StringIO(), io.StringIO()
+        with self.lock_fault(unlock=unlock, close=close) as closed, \
+                contextlib.redirect_stdout(output), contextlib.redirect_stderr(errors):
+            code = MODULE.main(["--auto-enable", "approved"])
+        self.assertEqual(code, 0)
+        self.assertIn("AUTO-APPLY: ENABLED", output.getvalue())
+        self.assertIn("authorization committed", errors.getvalue())
+        self.assertIn("lock cleanup failed", errors.getvalue())
+        if unlock:
+            self.assertIn("injected unlock failure", errors.getvalue())
+        if close:
+            self.assertIn("injected lock close failure", errors.getvalue())
+        self.assertEqual(len(closed), 1)
+        self.assertTrue(self.authorization_file.exists())
+        self.assertIsNone(self.read_guard())
+        status = io.StringIO()
+        with contextlib.redirect_stdout(status):
+            self.assertEqual(MODULE.main(["--auto-status"]), 0)
+        self.assertIn("EFFECTIVE: ENABLED", status.getvalue())
+        code, output, _errors, addm = self.run_auto_apply()
+        self.assertEqual(code, 0)
+        self.assertIn("APPLIED [ADD]", output)
+        addm.assert_called_once()
+
+    def test_committed_enable_unlock_failure_warns_and_attempts_close(self):
+        self.assert_committed_enable_lock_fault(unlock=True)
+
+    def test_committed_enable_lock_close_failure_warns(self):
+        self.assert_committed_enable_lock_fault(close=True)
+
+    def test_committed_enable_reports_both_lock_cleanup_failures(self):
+        self.assert_committed_enable_lock_fault(unlock=True, close=True)
+
+    def test_precommit_persistence_and_lock_cleanup_failures_preserve_error(self):
+        self.initialize()
+        errors = io.StringIO()
+        persist = MODULE._persist_auto_apply_authorization
+
+        def fail_after_persist(authorization):
+            persist(authorization)
+            raise MODULE.ExecutorStateError("injected persistence failure")
+
+        with self.lock_fault(unlock=True, close=True) as closed, patch.object(
+            MODULE, "_persist_auto_apply_authorization",
+            side_effect=fail_after_persist,
+        ), contextlib.redirect_stderr(errors):
+            code = MODULE.main(["--auto-enable", "approved"])
+        self.assertEqual(code, 3)
+        self.assertIn("injected persistence failure", errors.getvalue())
+        self.assertIn("injected unlock failure", errors.getvalue())
+        self.assertIn("injected lock close failure", errors.getvalue())
+        self.assertEqual(len(closed), 1)
+        self.assertIsNotNone(self.read_guard())
+        self.assertTrue(self.authorization_file.exists())
+        code, _output, _errors, addm = self.run_auto_apply()
+        self.assertEqual(code, 1)
+        addm.assert_not_called()
+
+    def test_enable_lock_acquisition_failure_is_not_success(self):
+        self.initialize()
+        errors = io.StringIO()
+        with self.lock_fault(acquire=True, close=True) as closed, \
+                contextlib.redirect_stderr(errors):
+            code = MODULE.main(["--auto-enable", "approved"])
+        self.assertEqual(code, 3)
+        self.assertIn("could not acquire apply lock", errors.getvalue())
+        self.assertIn("injected lock close failure", errors.getvalue())
+        self.assertEqual(len(closed), 1)
+        self.assertFalse(self.authorization_file.exists())
+        self.assertIsNone(self.read_guard())
+
+    def test_manual_apply_lock_cleanup_failure_remains_aborted(self):
+        self.initialize()
+        with self.lock_fault(unlock=True) as closed, patch.object(
+            MODULE, "run_ifconfig_addm"
+        ) as addm:
+            results = MODULE.apply_networks(
+                [CONFIG], [], self.lock_path, self.state_directory, self.root,
+                self.owner_uid, self.owner_gid,
+                planning_state_reader=lambda *_args: make_planning_state(
+                    {"vmenet0", "vlan2"}
+                ),
+            )
+        self.assertEqual(results[CONFIG.name].status, "ABORTED")
+        self.assertIn("lock cleanup failed", results[CONFIG.name].reason)
+        self.assertEqual(len(closed), 1)
+        addm.assert_not_called()
+
+    def test_auto_apply_lock_cleanup_failure_remains_aborted(self):
+        self.enable()
+        with self.lock_fault(unlock=True) as closed:
+            code, _output, errors, addm = self.run_auto_apply(
+                states=[make_planning_state({"vmenet0", "vlan2"})]
+            )
+        self.assertEqual(code, 1)
+        self.assertIn("lock cleanup failed", errors)
+        self.assertEqual(len(closed), 1)
+        addm.assert_not_called()
+
+    def test_clear_inhibit_lock_cleanup_failure_remains_reported(self):
+        self.enable()
+        MODULE._persist_executor_state(
+            MODULE._make_executor_state("INHIBITED", "fault"),
+            self.state_directory, self.root, self.owner_uid, self.owner_gid,
+            expected_current_status="READY",
+        )
+        errors = io.StringIO()
+        with self.lock_fault(unlock=True) as closed, \
+                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(errors):
+            code = MODULE.main(["--clear-inhibit", "reviewed"])
+        self.assertEqual(code, 3)
+        self.assertIn("lock cleanup failed", errors.getvalue())
+        self.assertEqual(len(closed), 1)
+        self.assertFalse(self.authorization_file.exists())
+
+    def test_auto_disable_lock_cleanup_failure_remains_reported(self):
+        self.enable()
+        errors = io.StringIO()
+        with self.lock_fault(unlock=True) as closed, \
+                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(errors):
+            code = MODULE.main(["--auto-disable", "maintenance"])
+        self.assertEqual(code, 3)
+        self.assertIn("lock cleanup failed", errors.getvalue())
+        self.assertEqual(len(closed), 1)
+        self.assertFalse(self.authorization_file.exists())
+
     def test_auth_post_rename_fsync_failure_keeps_guard_and_blocks_apply(self):
         self.initialize()
         real_fsync = os.fsync
