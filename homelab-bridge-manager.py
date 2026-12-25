@@ -966,6 +966,25 @@ def make_inventory_planning_state_reader(
     return read_planning_state
 
 
+def make_inventory_final_revalidator(configs, configuration_revalidator):
+    def revalidate():
+        policy = configuration_revalidator()
+        try:
+            networks = read_inventory(policy)
+            validate_inventory_policy_match(policy, networks, configs)
+        except (InventoryWait, InventoryBlocked):
+            configuration_revalidator()
+            raise
+        except (OSError, ValueError, RecursionError) as error:
+            configuration_revalidator()
+            raise InventoryBlocked(
+                f"inventory could not be revalidated: {error}"
+            ) from error
+        configuration_revalidator()
+
+    return revalidate
+
+
 def get_interface_indices():
     return {name: index for index, name in socket.if_nameindex()}
 
@@ -2339,15 +2358,16 @@ def _remove_auto_apply_authorization(
         expected_gid,
     )
     try:
+        removed = True
         try:
             os.unlink(
                 AUTO_APPLY_AUTHORIZATION_PATH.name,
                 dir_fd=directory_descriptor,
             )
         except FileNotFoundError:
-            return False
+            removed = False
         os.fsync(directory_descriptor)
-        return True
+        return removed
     except OSError as error:
         raise ExecutorStateError(
             f"could not durably remove auto-apply authorization: {error}"
@@ -2476,6 +2496,9 @@ def clear_executor_inhibition(
             f"executor state is {current_state.status} and no transaction guard "
             "is present; it is not inhibited"
         )
+    _remove_auto_apply_authorization(
+        state_directory, parent_directory, expected_uid, expected_gid
+    )
     _persist_executor_state(
         _make_executor_state("READY", f"cleared by administrator: {reason}"),
         state_directory,
@@ -2541,6 +2564,7 @@ def apply_networks(
     state_owner_gid=None,
     planning_state_reader=None,
     configuration_revalidator=None,
+    inventory_revalidator=None,
     lock_already_held=False,
 ):
     results = {}
@@ -3002,6 +3026,14 @@ def apply_networks(
                     revalidate_configuration(
                         "Policy/configuration changed immediately before ifconfig"
                     )
+                    if inventory_revalidator is not None:
+                        inventory_revalidator()
+                except InventoryWait as error:
+                    results[config.name] = ExecutionResult(
+                        "SKIPPED", f"inventory unavailable before ifconfig: {error}",
+                        bridge, "WAIT",
+                    )
+                    continue
                 except InventoryBlocked as error:
                     reason, persisted = inhibit_after_block(
                         f"Policy/configuration BLOCK immediately before ifconfig: "
@@ -3146,10 +3178,12 @@ def apply_networks(
                         revalidate_configuration(
                             "Policy/configuration changed during post-execution verification"
                         )
-                    except InventoryBlocked as error:
+                        if inventory_revalidator is not None:
+                            inventory_revalidator()
+                    except (InventoryWait, InventoryBlocked) as error:
                         results[config.name] = ExecutionResult(
                             "UNVERIFIED",
-                            f"post-execution Policy/configuration revalidation "
+                            f"post-execution Inventory/Policy/configuration revalidation "
                             f"failed: {error}",
                             bridge,
                             "ADD",
@@ -3356,6 +3390,10 @@ def enable_auto_apply(reason):
             raise ExecutorStateError(
                 "auto-apply cannot be enabled while a transaction guard is present"
             )
+        if read_auto_apply_authorization() is not None:
+            raise ExecutorStateError(
+                "auto-apply authorization already exists; disable it first"
+            )
         policy, configs = load_auto_apply_inputs()
         revalidate = make_inventory_configuration_revalidator(
             policy,
@@ -3372,7 +3410,47 @@ def enable_auto_apply(reason):
             network_config_digest(configs),
             reason,
         )
+        _persist_transaction_guard(
+            _make_transaction_guard("auto-apply authorization transition"),
+            EXECUTOR_STATE_DIRECTORY,
+            HOMELAB_MANAGER_DIRECTORY,
+            ROOT_UID,
+            ROOT_GID,
+        )
         _persist_auto_apply_authorization(authorization)
+        directory_descriptor = _open_executor_state_directory(
+            EXECUTOR_STATE_DIRECTORY, HOMELAB_MANAGER_DIRECTORY,
+            False, ROOT_UID, ROOT_GID,
+        )
+        committed = False
+        try:
+            try:
+                os.unlink(TRANSACTION_GUARD_PATH.name, dir_fd=directory_descriptor)
+            except OSError as error:
+                raise ExecutorStateError(
+                    f"could not commit auto-apply authorization: {error}"
+                ) from error
+            committed = True
+            # Unlink is the commit point: subsequent errors must not report failure.
+            try:
+                os.fsync(directory_descriptor)
+            except OSError as error:
+                print(
+                    "AUTO-APPLY: ENABLED, but guard removal could not be "
+                    f"durably synced; a restart may restore the guard: {error}",
+                    file=sys.stderr,
+                )
+        finally:
+            try:
+                os.close(directory_descriptor)
+            except OSError as error:
+                if not committed:
+                    raise
+                print(
+                    f"AUTO-APPLY: ENABLED, but closing the state directory "
+                    f"failed after commit: {error}",
+                    file=sys.stderr,
+                )
         return authorization
 
 
@@ -3385,8 +3463,15 @@ def disable_auto_apply(reason):
 
 def auto_apply_status():
     authorization = read_auto_apply_authorization()
+    state = read_executor_state()
+    guard = read_transaction_guard()
+    guard_status = "PRESENT" if guard is not None else "ABSENT"
     if authorization is None:
-        print("AUTO-APPLY: DISABLED (authorization absent)")
+        print(
+            f"AUTO-APPLY AUTHORIZATION: DISABLED (absent); "
+            f"EXECUTOR STATE: {state.status}; TRANSACTION GUARD: {guard_status}; "
+            "EFFECTIVE: DISABLED"
+        )
         return 0
     policy, configs = load_auto_apply_inputs()
     policy_matches = (
@@ -3396,9 +3481,17 @@ def auto_apply_status():
         network_config_digest(configs) == authorization.config_fingerprint
     )
     print(
-        "AUTO-APPLY: "
+        "AUTO-APPLY AUTHORIZATION: "
         f"{'ENABLED' if policy_matches and config_matches else 'STALE'} "
         f"(enabled_at={authorization.enabled_at}; reason={authorization.reason})"
+    )
+    effective = (
+        policy_matches and config_matches and state.status == "READY"
+        and guard is None
+    )
+    print(
+        f"EXECUTOR STATE: {state.status}; TRANSACTION GUARD: {guard_status}; "
+        f"AUTO-APPLY EFFECTIVE: {'ENABLED' if effective else 'DISABLED'}"
     )
     if not policy_matches:
         print("AUTO-APPLY: authorized Policy fingerprint does not match")
@@ -3524,6 +3617,9 @@ def run_auto_apply():
                 [],
                 planning_state_reader=planning_state_reader,
                 configuration_revalidator=configuration_revalidator,
+                inventory_revalidator=make_inventory_final_revalidator(
+                    configs, configuration_revalidator
+                ),
                 lock_already_held=True,
             )
             for config in configs:
@@ -3936,6 +4032,9 @@ def main(argv=None):
                     vm_directories,
                     planning_state_reader=planning_state_reader,
                     configuration_revalidator=configuration_revalidator,
+                    inventory_revalidator=make_inventory_final_revalidator(
+                        configs, configuration_revalidator
+                    ),
                 )
                 for config in configs:
                     print(format_execution(config, results[config.name]))

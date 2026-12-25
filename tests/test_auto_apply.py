@@ -3,6 +3,7 @@ import importlib.util
 import io
 import json
 import os
+import stat
 import subprocess
 import tempfile
 import unittest
@@ -173,6 +174,8 @@ class AutoApplyTests(unittest.TestCase):
         with patch.object(
             MODULE, "make_inventory_planning_state_reader", side_effect=reader_factory
         ), patch.object(
+            MODULE, "read_inventory", return_value={UUID_A: {MAC_A, MAC_B}}
+        ), patch.object(
             MODULE,
             "run_ifconfig_addm",
             return_value=subprocess.CompletedProcess(
@@ -192,6 +195,202 @@ class AutoApplyTests(unittest.TestCase):
             self.owner_uid,
             self.owner_gid,
         )
+
+    def test_auth_post_rename_fsync_failure_keeps_guard_and_blocks_apply(self):
+        self.initialize()
+        real_fsync = os.fsync
+
+        def fail_auth_directory_sync(fd):
+            if (
+                stat.S_ISDIR(os.fstat(fd).st_mode)
+                and self.authorization_file.exists()
+            ):
+                raise OSError("injected authorization fsync failure")
+            return real_fsync(fd)
+
+        with patch.object(MODULE.os, "fsync", side_effect=fail_auth_directory_sync):
+            with self.assertRaises(MODULE.ExecutorStateError):
+                MODULE.enable_auto_apply("approved")
+        self.assertTrue(self.authorization_file.exists())
+        self.assertIsNotNone(self.read_guard())
+        code, _out, _err, addm = self.run_auto_apply()
+        self.assertEqual(code, 1)
+        addm.assert_not_called()
+
+    def test_auth_interruption_after_write_keeps_guard_and_blocks_apply(self):
+        self.initialize()
+        persist = MODULE._persist_auto_apply_authorization
+
+        def interrupt_after_write(authorization):
+            persist(authorization)
+            raise KeyboardInterrupt()
+
+        with patch.object(
+            MODULE, "_persist_auto_apply_authorization",
+            side_effect=interrupt_after_write,
+        ):
+            with self.assertRaises(KeyboardInterrupt):
+                MODULE.enable_auto_apply("approved")
+        self.assertTrue(self.authorization_file.exists())
+        self.assertIsNotNone(self.read_guard())
+        code, _out, _err, addm = self.run_auto_apply()
+        self.assertEqual(code, 1)
+        addm.assert_not_called()
+
+    def test_auth_write_and_cleanup_failure_cannot_remove_guard(self):
+        self.initialize()
+        real_write = os.write
+        real_unlink = os.unlink
+
+        def fail_auth_write(fd, data):
+            if b'"enabled_at"' in data:
+                raise OSError("injected authorization write failure")
+            return real_write(fd, data)
+
+        def fail_auth_cleanup(path, *args, **kwargs):
+            if str(path).startswith(".auto-apply-authorization.json."):
+                raise OSError("injected temporary-file cleanup failure")
+            return real_unlink(path, *args, **kwargs)
+
+        with patch.object(
+            MODULE.os, "write", side_effect=fail_auth_write,
+        ), patch.object(MODULE.os, "unlink", side_effect=fail_auth_cleanup):
+            with self.assertRaises(MODULE.ExecutorStateError):
+                MODULE.enable_auto_apply("approved")
+        self.assertIsNotNone(self.read_guard())
+        code, _out, _err, addm = self.run_auto_apply()
+        self.assertEqual(code, 0)
+        addm.assert_not_called()
+
+    def test_guard_unlink_fsync_failure_is_reported_as_post_commit_warning(self):
+        self.initialize()
+        real_fsync = os.fsync
+
+        def fail_after_guard_removal(fd):
+            if (
+                stat.S_ISDIR(os.fstat(fd).st_mode)
+                and self.authorization_file.exists()
+                and not self.guard_file.exists()
+            ):
+                raise OSError("injected guard removal fsync failure")
+            return real_fsync(fd)
+
+        errors = io.StringIO()
+        with patch.object(MODULE.os, "fsync", side_effect=fail_after_guard_removal), \
+                contextlib.redirect_stderr(errors):
+            authorization = MODULE.enable_auto_apply("approved")
+        self.assertEqual(authorization.reason, "approved")
+        self.assertIn("ENABLED, but", errors.getvalue())
+        self.assertIsNone(self.read_guard())
+
+    def test_guard_unlink_failure_keeps_authorization_blocked(self):
+        self.initialize()
+        real_unlink = os.unlink
+
+        def fail_guard_unlink(path, *args, **kwargs):
+            if path == MODULE.TRANSACTION_GUARD_PATH.name:
+                raise OSError("injected guard unlink failure")
+            return real_unlink(path, *args, **kwargs)
+
+        with patch.object(MODULE.os, "unlink", side_effect=fail_guard_unlink):
+            with self.assertRaises(MODULE.ExecutorStateError):
+                MODULE.enable_auto_apply("approved")
+        self.assertTrue(self.authorization_file.exists())
+        self.assertIsNotNone(self.read_guard())
+        code, _out, _err, addm = self.run_auto_apply()
+        self.assertEqual(code, 1)
+        addm.assert_not_called()
+
+    def test_existing_authorization_requires_explicit_disable_before_enable(self):
+        self.enable()
+        with self.assertRaisesRegex(MODULE.ExecutorStateError, "disable it first"):
+            MODULE.enable_auto_apply("second approval")
+        self.assertIsNone(self.read_guard())
+
+    def test_clear_inhibit_invalidates_old_authorization_before_ready(self):
+        self.enable()
+        self.write_policy(self.policy_document(macs=[MAC_A]))
+        code, _out, _err, _addm = self.run_auto_apply()
+        self.assertEqual(code, 3)
+        self.write_policy()
+        with contextlib.redirect_stdout(io.StringIO()):
+            code = MODULE.main(["--clear-inhibit", "reviewed and resolved"])
+        self.assertEqual(code, 0)
+        self.assertEqual(self.read_state().status, "READY")
+        self.assertFalse(self.authorization_file.exists())
+        code, output, _err, addm = self.run_auto_apply()
+        self.assertEqual(code, 0)
+        self.assertIn("authorization absent", output)
+        addm.assert_not_called()
+        MODULE.enable_auto_apply("explicit reapproval")
+        code, output, _err, addm = self.run_auto_apply()
+        self.assertEqual(code, 0)
+        self.assertIn("APPLIED [ADD]", output)
+        addm.assert_called_once()
+
+    def test_clear_inhibit_invalidation_failure_keeps_inhibited(self):
+        self.enable()
+        MODULE._persist_executor_state(
+            MODULE._make_executor_state("INHIBITED", "fault"),
+            self.state_directory, self.root, self.owner_uid, self.owner_gid,
+            expected_current_status="READY",
+        )
+        with patch.object(
+            MODULE, "_remove_auto_apply_authorization",
+            side_effect=MODULE.ExecutorStateError("invalidation failed"),
+        ), contextlib.redirect_stderr(io.StringIO()):
+            code = MODULE.main(["--clear-inhibit", "reviewed"])
+        self.assertEqual(code, 3)
+        self.assertEqual(self.read_state().status, "INHIBITED")
+        self.assertTrue(self.authorization_file.exists())
+
+    def test_clear_inhibit_sync_failure_retries_sync_even_if_file_absent(self):
+        self.enable()
+        MODULE._persist_executor_state(
+            MODULE._make_executor_state("INHIBITED", "fault"),
+            self.state_directory, self.root, self.owner_uid, self.owner_gid,
+            expected_current_status="READY",
+        )
+        real_fsync = os.fsync
+
+        def fail_directory_sync(fd):
+            if stat.S_ISDIR(os.fstat(fd).st_mode):
+                raise OSError("injected invalidation fsync failure")
+            return real_fsync(fd)
+
+        with patch.object(MODULE.os, "fsync", side_effect=fail_directory_sync), \
+                contextlib.redirect_stderr(io.StringIO()):
+            code = MODULE.main(["--clear-inhibit", "reviewed"])
+        self.assertEqual(code, 3)
+        self.assertEqual(self.read_state().status, "INHIBITED")
+        self.assertFalse(self.authorization_file.exists())
+        with patch.object(MODULE.os, "fsync", side_effect=fail_directory_sync), \
+                contextlib.redirect_stderr(io.StringIO()):
+            code = MODULE.main(["--clear-inhibit", "retry"])
+        self.assertEqual(code, 3)
+        self.assertEqual(self.read_state().status, "INHIBITED")
+        with contextlib.redirect_stdout(io.StringIO()):
+            code = MODULE.main(["--clear-inhibit", "retry after storage repair"])
+        self.assertEqual(code, 0)
+        self.assertEqual(self.read_state().status, "READY")
+        self.assertFalse(self.authorization_file.exists())
+
+    def test_auto_status_distinguishes_authorization_from_inhibited_state(self):
+        self.enable()
+        MODULE._persist_executor_state(
+            MODULE._make_executor_state("INHIBITED", "fault"),
+            self.state_directory, self.root, self.owner_uid, self.owner_gid,
+            expected_current_status="READY",
+        )
+        self.create_guard()
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            code = MODULE.main(["--auto-status"])
+        self.assertEqual(code, 0)
+        self.assertIn("AUTHORIZATION: ENABLED", output.getvalue())
+        self.assertIn("EXECUTOR STATE: INHIBITED", output.getvalue())
+        self.assertIn("TRANSACTION GUARD: PRESENT", output.getvalue())
+        self.assertIn("EFFECTIVE: DISABLED", output.getvalue())
 
     def test_missing_authorization_skips_without_network_or_state_changes(self):
         self.initialize()

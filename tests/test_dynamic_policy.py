@@ -165,7 +165,7 @@ class DynamicPolicyTests(unittest.TestCase):
             configuration_revalidator=self.configuration_revalidator,
         )
 
-    def run_apply(self, on_inventory_read=None):
+    def run_apply(self, on_inventory_read=None, final_inventory_check=False):
         self.initialize()
         planning_reader = self.make_reader()
         read_count = 0
@@ -208,8 +208,154 @@ class DynamicPolicyTests(unittest.TestCase):
                 self.owner_gid,
                 planning_state_reader=planning_reader,
                 configuration_revalidator=self.configuration_revalidator,
+                inventory_revalidator=(
+                    MODULE.make_inventory_final_revalidator(
+                        [CONFIG], self.configuration_revalidator
+                    )
+                    if final_inventory_check else None
+                ),
             )[CONFIG.name]
         return result, run_addm, inventory_reader
+
+    def test_inventory_expired_after_final_discovery_waits_without_mutation(self):
+        def expire(read_count):
+            if read_count == 4:
+                raise MODULE.InventoryWait("inventory is stale")
+
+        result, addm, _ = self.run_apply(expire, final_inventory_check=True)
+        self.assertEqual((result.status, result.plan_action), ("SKIPPED", "WAIT"))
+        self.assertEqual(self.read_state().status, "READY")
+        self.assertIsNone(self.read_guard())
+        addm.assert_not_called()
+
+    def test_inventory_missing_after_final_discovery_waits_without_mutation(self):
+        def missing(read_count):
+            if read_count == 4:
+                raise MODULE.InventoryWait("inventory file is not present")
+
+        result, addm, _ = self.run_apply(missing, final_inventory_check=True)
+        self.assertEqual((result.status, result.plan_action), ("SKIPPED", "WAIT"))
+        self.assertEqual(self.read_state().status, "READY")
+        self.assertIsNone(self.read_guard())
+        addm.assert_not_called()
+
+    def test_inventory_incomplete_after_final_discovery_waits_without_mutation(self):
+        def incomplete(read_count):
+            if read_count == 4:
+                raise MODULE.InventoryWait("inventory is marked incomplete")
+
+        result, addm, _ = self.run_apply(incomplete, final_inventory_check=True)
+        self.assertEqual((result.status, result.plan_action), ("SKIPPED", "WAIT"))
+        self.assertEqual(self.read_state().status, "READY")
+        self.assertIsNone(self.read_guard())
+        addm.assert_not_called()
+
+    def test_invalid_inventory_after_final_discovery_blocks_before_mutation(self):
+        def invalid(read_count):
+            if read_count == 4:
+                raise MODULE.InventoryBlocked("invalid inventory")
+
+        result, addm, _ = self.run_apply(invalid, final_inventory_check=True)
+        self.assertEqual((result.status, result.plan_action), ("SKIPPED", "BLOCK"))
+        self.assertEqual(self.read_state().status, "INHIBITED")
+        self.assertIsNotNone(self.read_guard())
+        addm.assert_not_called()
+
+    def test_inventory_allowlist_change_after_final_discovery_blocks(self):
+        self.initialize()
+        reader = self.make_reader()
+        count = 0
+
+        def read_inventory(_policy):
+            nonlocal count
+            count += 1
+            return {UUID_A: {MAC_A}} if count == 4 else POLICY_NETWORKS
+
+        with patch.object(MODULE, "read_inventory", side_effect=read_inventory), patch.object(
+            MODULE, "read_inventory_planning_state",
+            side_effect=[make_state(), make_state(), make_state()],
+        ), patch.object(MODULE, "run_ifconfig_addm") as addm:
+            result = MODULE.apply_networks(
+                [CONFIG], [], self.lock_path, self.state_directory, self.root,
+                self.owner_uid, self.owner_gid, planning_state_reader=reader,
+                configuration_revalidator=self.configuration_revalidator,
+                inventory_revalidator=MODULE.make_inventory_final_revalidator(
+                    [CONFIG], self.configuration_revalidator
+                ),
+            )[CONFIG.name]
+        self.assertEqual((result.status, result.plan_action), ("SKIPPED", "BLOCK"))
+        self.assertEqual(self.read_state().status, "INHIBITED")
+        self.assertIsNotNone(self.read_guard())
+        addm.assert_not_called()
+
+    def test_policy_change_takes_precedence_over_final_inventory_wait(self):
+        def change_and_expire(read_count):
+            if read_count == 4:
+                policy = self.policy_document()
+                policy["maximum_age_seconds"] = 59
+                self.write_policy(policy)
+                raise MODULE.InventoryWait("inventory is stale")
+
+        result, addm, _ = self.run_apply(change_and_expire, final_inventory_check=True)
+        self.assertEqual((result.status, result.plan_action), ("SKIPPED", "BLOCK"))
+        self.assertEqual(self.read_state().status, "INHIBITED")
+        self.assertIsNotNone(self.read_guard())
+        addm.assert_not_called()
+
+    def test_inventory_expired_after_post_discovery_is_unverified(self):
+        def expire(read_count):
+            if read_count == 6:
+                raise MODULE.InventoryWait("inventory is stale")
+
+        result, addm, _ = self.run_apply(expire, final_inventory_check=True)
+        self.assertEqual(result.status, "UNVERIFIED")
+        self.assertEqual(self.read_state().status, "INHIBITED")
+        self.assertIsNotNone(self.read_guard())
+        addm.assert_called_once()
+
+    def test_invalid_inventory_after_post_discovery_is_unverified(self):
+        def invalid(read_count):
+            if read_count == 6:
+                raise MODULE.InventoryBlocked("invalid inventory")
+
+        result, addm, _ = self.run_apply(invalid, final_inventory_check=True)
+        self.assertEqual(result.status, "UNVERIFIED")
+        self.assertEqual(self.read_state().status, "INHIBITED")
+        self.assertIsNotNone(self.read_guard())
+        addm.assert_called_once()
+
+    def test_inventory_mismatch_after_post_discovery_is_unverified(self):
+        self.initialize()
+        reader = self.make_reader()
+        count = 0
+
+        def read_inventory(_policy):
+            nonlocal count
+            count += 1
+            return {UUID_A: {MAC_A}} if count == 6 else POLICY_NETWORKS
+
+        states = [
+            make_state(), make_state(), make_state(),
+            make_state({"vmenet0", "vlan2"}),
+        ]
+        with patch.object(MODULE, "read_inventory", side_effect=read_inventory), patch.object(
+            MODULE, "read_inventory_planning_state", side_effect=states
+        ), patch.object(
+            MODULE, "run_ifconfig_addm",
+            return_value=subprocess.CompletedProcess([], 0, stdout="", stderr=""),
+        ) as addm:
+            result = MODULE.apply_networks(
+                [CONFIG], [], self.lock_path, self.state_directory, self.root,
+                self.owner_uid, self.owner_gid, planning_state_reader=reader,
+                configuration_revalidator=self.configuration_revalidator,
+                inventory_revalidator=MODULE.make_inventory_final_revalidator(
+                    [CONFIG], self.configuration_revalidator
+                ),
+            )[CONFIG.name]
+        self.assertEqual(result.status, "UNVERIFIED")
+        self.assertEqual(self.read_state().status, "INHIBITED")
+        self.assertIsNotNone(self.read_guard())
+        addm.assert_called_once()
 
     def assert_blocked_before_mutation(self, result, run_addm):
         self.assertEqual(result.status, "SKIPPED")
