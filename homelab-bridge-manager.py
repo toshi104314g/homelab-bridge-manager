@@ -26,6 +26,7 @@ DEFAULT_UTM_DOCUMENTS = (
 ROOT_INSTALL_MANAGER_DIRECTORY = Path("/Library/HomelabBridgeManager")
 HOMELAB_MANAGER_DIRECTORY = ROOT_INSTALL_MANAGER_DIRECTORY
 INVENTORY_POLICY_PATH = HOMELAB_MANAGER_DIRECTORY / "inventory-policy.json"
+NETWORK_CONFIG_PATH = HOMELAB_MANAGER_DIRECTORY / "networks.json"
 INVENTORY_DIRECTORY = HOMELAB_MANAGER_DIRECTORY / "inbox"
 INVENTORY_PATH = INVENTORY_DIRECTORY / "utm-inventory.json"
 EXECUTOR_STATE_DIRECTORY = HOMELAB_MANAGER_DIRECTORY / "state"
@@ -852,15 +853,13 @@ def network_config_fingerprint(configs):
     )
 
 
-def make_inventory_planning_state_reader(
+def make_inventory_configuration_revalidator(
     policy, configs, policy_path=None, config_path=None
 ):
     initial_policy_fingerprint = inventory_policy_fingerprint(policy)
     initial_config_fingerprint = network_config_fingerprint(configs)
-    initial_identity = None
 
-    def read_inventory_state(vm_directories, current_configs):
-        nonlocal initial_identity
+    def revalidate():
         current_policy = policy
         if policy_path is not None:
             try:
@@ -895,7 +894,25 @@ def make_inventory_planning_state_reader(
                 raise InventoryBlocked(
                     "network configuration changed during Apply"
                 )
+        return current_policy
 
+    return revalidate
+
+
+def make_inventory_planning_state_reader(
+    policy, configs, policy_path=None, config_path=None,
+    configuration_revalidator=None,
+):
+    initial_identity = None
+    configuration_revalidator = configuration_revalidator or (
+        make_inventory_configuration_revalidator(
+            policy, configs, policy_path, config_path
+        )
+    )
+
+    def read_inventory_state(vm_directories, current_configs):
+        nonlocal initial_identity
+        current_policy = configuration_revalidator()
         networks = read_inventory(current_policy)
         validate_inventory_policy_match(
             current_policy, networks, current_configs
@@ -2299,7 +2316,7 @@ def clear_executor_inhibition(
             ) from error
 
 
-def inhibit_for_startup_policy_failure(reason):
+def inhibit_for_startup_apply_failure(reason):
     with exclusive_apply_lock():
         current_state = read_executor_state()
         current_guard = read_transaction_guard()
@@ -2315,7 +2332,7 @@ def inhibit_for_startup_policy_failure(reason):
         _persist_executor_state(
             _make_executor_state(
                 "INHIBITED",
-                f"Inventory Policy precondition failed before Apply: {reason}",
+                f"Apply precondition failed before execution: {reason}",
             ),
             EXECUTOR_STATE_DIRECTORY,
             HOMELAB_MANAGER_DIRECTORY,
@@ -2343,6 +2360,7 @@ def apply_networks(
     state_owner_uid=None,
     state_owner_gid=None,
     planning_state_reader=None,
+    configuration_revalidator=None,
 ):
     results = {}
     state_directory = state_directory or EXECUTOR_STATE_DIRECTORY
@@ -2359,6 +2377,14 @@ def apply_networks(
 
     def read_planning_state():
         return planning_state_reader(vm_directories, configs)
+
+    def revalidate_configuration(phase):
+        if configuration_revalidator is None:
+            return
+        try:
+            configuration_revalidator()
+        except (InventoryBlocked, OSError, ValueError, RecursionError) as error:
+            raise InventoryBlocked(f"{phase}: {error}") from error
 
     def persist_state(status, reason, expected_current_status=None):
         _persist_executor_state(
@@ -2782,6 +2808,27 @@ def apply_networks(
                     continue
 
                 try:
+                    revalidate_configuration(
+                        "Policy/configuration changed immediately before ifconfig"
+                    )
+                except InventoryBlocked as error:
+                    reason, persisted = inhibit_after_block(
+                        f"Policy/configuration BLOCK immediately before ifconfig: "
+                        f"{error}"
+                    )
+                    state_in_progress = False
+                    results[config.name] = ExecutionResult(
+                        "SKIPPED" if persisted else "ABORTED",
+                        reason,
+                        bridge,
+                        "BLOCK",
+                    )
+                    mark_following_networks_aborted(
+                        configs, config_index + 1, results
+                    )
+                    break
+
+                try:
                     command_result = run_ifconfig_addm(bridge, config.interface)
                 except subprocess.TimeoutExpired:
                     reason = inhibit_after_failure(
@@ -2903,6 +2950,19 @@ def apply_networks(
                         bridge,
                         "ADD",
                     )
+                if results[config.name].status == "APPLIED":
+                    try:
+                        revalidate_configuration(
+                            "Policy/configuration changed during post-execution verification"
+                        )
+                    except InventoryBlocked as error:
+                        results[config.name] = ExecutionResult(
+                            "UNVERIFIED",
+                            f"post-execution Policy/configuration revalidation "
+                            f"failed: {error}",
+                            bridge,
+                            "ADD",
+                        )
                 if results[config.name].status == "UNVERIFIED":
                     results[config.name] = ExecutionResult(
                         "UNVERIFIED",
@@ -2915,6 +2975,33 @@ def apply_networks(
                         configs, config_index + 1, results
                     )
                     break
+
+            if state_in_progress and configuration_revalidator is not None:
+                try:
+                    revalidate_configuration(
+                        "Policy/configuration changed before READY finalization"
+                    )
+                except InventoryBlocked as error:
+                    applied_configs = [
+                        config
+                        for config in configs
+                        if results.get(config.name)
+                        and results[config.name].status == "APPLIED"
+                    ]
+                    reason = inhibit_after_failure(
+                        "final Policy/configuration revalidation failed: "
+                        f"{error}"
+                    )
+                    if applied_configs:
+                        config = applied_configs[-1]
+                        previous = results[config.name]
+                        results[config.name] = ExecutionResult(
+                            "UNVERIFIED",
+                            reason,
+                            previous.bridge,
+                            previous.plan_action,
+                        )
+                    state_in_progress = False
 
             if state_in_progress:
                 try:
@@ -3153,12 +3240,6 @@ def main(argv=None):
                 expected_mode=0o644,
                 expected_gid=ROOT_GID,
             )
-            validate_root_controlled_file(
-                args.config,
-                "configuration",
-                expected_mode=0o600,
-                expected_gid=ROOT_GID,
-            )
         except (InventoryBlocked, OSError, ValueError) as error:
             print(
                 f"BLOCK: inventory mode precondition failed: {error}",
@@ -3172,7 +3253,7 @@ def main(argv=None):
             reason = f"inventory policy precondition failed: {error}"
             if args.apply:
                 try:
-                    disposition = inhibit_for_startup_policy_failure(str(error))
+                    disposition = inhibit_for_startup_apply_failure(str(error))
                 except (
                     LockUnavailable,
                     OSError,
@@ -3188,7 +3269,7 @@ def main(argv=None):
             return 3
         if args.apply and inventory_policy.schema_version != 2:
             try:
-                disposition = inhibit_for_startup_policy_failure(
+                disposition = inhibit_for_startup_apply_failure(
                     "Inventory Apply requires a schema-version-2 allowlist policy"
                 )
             except (
@@ -3207,9 +3288,44 @@ def main(argv=None):
                 file=sys.stderr,
             )
             return 3
+        try:
+            validate_root_controlled_file(
+                args.config,
+                "configuration",
+                expected_mode=0o600,
+                expected_gid=ROOT_GID,
+            )
+        except (InventoryBlocked, OSError, ValueError) as error:
+            if args.apply and args.config == NETWORK_CONFIG_PATH:
+                try:
+                    disposition = inhibit_for_startup_apply_failure(
+                        f"networks.json precondition failed: {error}"
+                    )
+                except (
+                    LockUnavailable,
+                    OSError,
+                    ValueError,
+                    ExecutorStateError,
+                ) as state_error:
+                    disposition = (
+                        "persistent inhibition could not be recorded: "
+                        f"{state_error}"
+                    )
+                print(
+                    f"BLOCK: networks.json precondition failed: {error}; "
+                    f"{disposition}",
+                    file=sys.stderr,
+                )
+                return 3
+            code = 3 if args.dry_run else 4
+            print(
+                f"BLOCK: configuration precondition failed: {error}",
+                file=sys.stderr,
+            )
+            return code
 
     if args.apply:
-        if os.geteuid() != 0:
+        if os.geteuid() != ROOT_UID:
             print("APPLY: --apply requires root privileges", file=sys.stderr)
             return 4
         try:
@@ -3221,7 +3337,44 @@ def main(argv=None):
     if args.config is not None:
         try:
             configs = load_network_config(args.config)
-        except (OSError, json.JSONDecodeError, ValueError) as error:
+        except (OSError, ValueError, RecursionError) as error:
+            if (
+                args.inventory_policy is not None
+                and args.apply
+                and args.config == NETWORK_CONFIG_PATH
+            ):
+                try:
+                    disposition = inhibit_for_startup_apply_failure(
+                        f"networks.json is invalid: {error}"
+                    )
+                except (
+                    LockUnavailable,
+                    OSError,
+                    ValueError,
+                    ExecutorStateError,
+                ) as state_error:
+                    disposition = (
+                        "persistent inhibition could not be recorded: "
+                        f"{state_error}"
+                    )
+                print(
+                    f"BLOCK: networks.json is invalid: {error}; "
+                    f"{disposition}",
+                    file=sys.stderr,
+                )
+                return 3
+            if args.dry_run:
+                print(
+                    f"BLOCK: configuration is invalid: {error}",
+                    file=sys.stderr,
+                )
+                return 3
+            if args.apply:
+                print(
+                    f"APPLY: configuration is invalid: {error}",
+                    file=sys.stderr,
+                )
+                return 4
             parser.error(str(error))
 
         if inventory_policy is not None:
@@ -3233,16 +3386,24 @@ def main(argv=None):
                         file=sys.stderr,
                     )
                     return 3
+                configuration_revalidator = (
+                    make_inventory_configuration_revalidator(
+                        inventory_policy,
+                        configs,
+                        policy_path=args.inventory_policy,
+                        config_path=args.config,
+                    )
+                )
                 planning_state_reader = make_inventory_planning_state_reader(
                     inventory_policy,
                     configs,
-                    policy_path=args.inventory_policy,
-                    config_path=args.config,
+                    configuration_revalidator=configuration_revalidator,
                 )
                 results = apply_networks(
                     configs,
                     vm_directories,
                     planning_state_reader=planning_state_reader,
+                    configuration_revalidator=configuration_revalidator,
                 )
                 for config in configs:
                     print(format_execution(config, results[config.name]))

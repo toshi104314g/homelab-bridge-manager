@@ -694,7 +694,7 @@ class InventoryCliTests(unittest.TestCase):
                 ),
             ), patch.object(
                 MODULE,
-                "inhibit_for_startup_policy_failure",
+                "inhibit_for_startup_apply_failure",
                 return_value="persistent inhibition recorded",
             ), patch.object(
                 MODULE, "apply_networks"

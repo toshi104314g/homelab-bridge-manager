@@ -72,6 +72,7 @@ class DynamicPolicyTests(unittest.TestCase):
         patches = (
             patch.object(MODULE, "HOMELAB_MANAGER_DIRECTORY", self.root),
             patch.object(MODULE, "INVENTORY_POLICY_PATH", self.policy_path),
+            patch.object(MODULE, "NETWORK_CONFIG_PATH", self.config_path),
             patch.object(MODULE, "INVENTORY_DIRECTORY", self.inbox),
             patch.object(MODULE, "INVENTORY_PATH", self.inventory_path),
             patch.object(MODULE, "EXECUTOR_STATE_DIRECTORY", self.state_directory),
@@ -79,6 +80,9 @@ class DynamicPolicyTests(unittest.TestCase):
             patch.object(MODULE, "ROOT_UID", self.owner_uid),
             patch.object(MODULE, "ROOT_GID", self.owner_gid),
             patch.object(MODULE, "validate_root_controlled_file"),
+            patch.object(
+                MODULE, "get_interface_indices", return_value=VALID_INDICES
+            ),
         )
         for item in patches:
             item.start()
@@ -147,11 +151,18 @@ class DynamicPolicyTests(unittest.TestCase):
     def make_reader(self):
         policy = MODULE.load_inventory_policy(self.policy_path)
         configs = MODULE.load_network_config(self.config_path)
+        self.configuration_revalidator = (
+            MODULE.make_inventory_configuration_revalidator(
+                policy,
+                configs,
+                policy_path=self.policy_path,
+                config_path=self.config_path,
+            )
+        )
         return MODULE.make_inventory_planning_state_reader(
             policy,
             configs,
-            policy_path=self.policy_path,
-            config_path=self.config_path,
+            configuration_revalidator=self.configuration_revalidator,
         )
 
     def run_apply(self, on_inventory_read=None):
@@ -196,6 +207,7 @@ class DynamicPolicyTests(unittest.TestCase):
                 self.owner_uid,
                 self.owner_gid,
                 planning_state_reader=planning_reader,
+                configuration_revalidator=self.configuration_revalidator,
             )[CONFIG.name]
         return result, run_addm, inventory_reader
 
@@ -256,6 +268,7 @@ class DynamicPolicyTests(unittest.TestCase):
                 [CONFIG], [], self.lock_path, self.state_directory, self.root,
                 self.owner_uid, self.owner_gid,
                 planning_state_reader=planning_reader,
+                configuration_revalidator=self.configuration_revalidator,
             )[CONFIG.name]
 
         self.assert_blocked_before_mutation(result, run_addm)
@@ -276,6 +289,7 @@ class DynamicPolicyTests(unittest.TestCase):
                 [CONFIG], [], self.lock_path, self.state_directory, self.root,
                 self.owner_uid, self.owner_gid,
                 planning_state_reader=planning_reader,
+                configuration_revalidator=self.configuration_revalidator,
             )[CONFIG.name]
 
         self.assert_blocked_before_mutation(result, run_addm)
@@ -339,6 +353,7 @@ class DynamicPolicyTests(unittest.TestCase):
                         [CONFIG], [], self.lock_path, self.state_directory,
                         self.root, self.owner_uid, self.owner_gid,
                         planning_state_reader=planning_reader,
+                        configuration_revalidator=self.configuration_revalidator,
                     )[CONFIG.name]
                 self.assert_blocked_before_mutation(result, run_addm)
                 inventory_reader.assert_not_called()
@@ -358,14 +373,32 @@ class DynamicPolicyTests(unittest.TestCase):
         self.assertIsNotNone(self.read_guard())
         run_addm.assert_not_called()
 
-    def test_policy_change_after_ifconfig_is_unverified_and_keeps_guard(self):
+    def test_policy_change_during_final_discovery_blocks_before_ifconfig(self):
         def change_after_final_precheck(read_count):
             if read_count == 3:
                 policy = self.policy_document()
                 policy["allowed_networks"][0]["macs"][1] = "aa:bb:cc:dd:ee:04"
                 self.write_policy(policy)
 
-        result, run_addm, _ = self.run_apply(change_after_final_precheck)
+        result, run_addm, inventory_reader = self.run_apply(
+            change_after_final_precheck
+        )
+
+        self.assertEqual(result.status, "SKIPPED")
+        self.assertEqual(result.plan_action, "BLOCK")
+        self.assertEqual(self.read_state().status, "INHIBITED")
+        self.assertIsNotNone(self.read_guard())
+        self.assertEqual(inventory_reader.call_count, 3)
+        run_addm.assert_not_called()
+
+    def test_policy_change_during_post_discovery_is_unverified_and_keeps_guard(self):
+        def change_during_post_discovery(read_count):
+            if read_count == 4:
+                policy = self.policy_document()
+                policy["allowed_networks"][0]["macs"][1] = "aa:bb:cc:dd:ee:04"
+                self.write_policy(policy)
+
+        result, run_addm, _ = self.run_apply(change_during_post_discovery)
 
         self.assertEqual(result.status, "UNVERIFIED")
         self.assertEqual(self.read_state().status, "INHIBITED")
@@ -385,6 +418,7 @@ class DynamicPolicyTests(unittest.TestCase):
                 [CONFIG], [], self.lock_path, self.state_directory, self.root,
                 self.owner_uid, self.owner_gid,
                 planning_state_reader=planning_reader,
+                configuration_revalidator=self.configuration_revalidator,
             )[CONFIG.name]
         self.assertEqual(blocked.plan_action, "BLOCK")
         self.assertEqual(self.read_state().status, "INHIBITED")
@@ -397,6 +431,7 @@ class DynamicPolicyTests(unittest.TestCase):
                 [CONFIG], [], self.lock_path, self.state_directory, self.root,
                 self.owner_uid, self.owner_gid,
                 planning_state_reader=planning_reader,
+                configuration_revalidator=self.configuration_revalidator,
             )[CONFIG.name]
         self.assertEqual(retry.status, "ABORTED")
         self.assertEqual(self.read_state().status, "INHIBITED")
@@ -425,12 +460,13 @@ class DynamicPolicyTests(unittest.TestCase):
                 [CONFIG], [], self.lock_path, self.state_directory, self.root,
                 self.owner_uid, self.owner_gid,
                 planning_state_reader=planning_reader,
+                configuration_revalidator=self.configuration_revalidator,
             )[CONFIG.name]
 
         self.assert_blocked_before_mutation(result, run_addm)
 
-    def test_network_config_change_after_ifconfig_is_unverified(self):
-        def change_after_final_precheck(read_count):
+    def test_network_config_change_during_final_discovery_blocks_before_ifconfig(self):
+        def change_during_final_discovery(read_count):
             if read_count == 3:
                 changed = {
                     "networks": [{
@@ -445,7 +481,34 @@ class DynamicPolicyTests(unittest.TestCase):
                 }
                 self.write_config(changed)
 
-        result, run_addm, _ = self.run_apply(change_after_final_precheck)
+        result, run_addm, inventory_reader = self.run_apply(
+            change_during_final_discovery
+        )
+
+        self.assertEqual(result.status, "SKIPPED")
+        self.assertEqual(result.plan_action, "BLOCK")
+        self.assertEqual(self.read_state().status, "INHIBITED")
+        self.assertIsNotNone(self.read_guard())
+        self.assertEqual(inventory_reader.call_count, 3)
+        run_addm.assert_not_called()
+
+    def test_network_config_change_during_post_discovery_is_unverified(self):
+        def change_during_post_discovery(read_count):
+            if read_count == 4:
+                changed = {
+                    "networks": [{
+                        "name": "Mgmt-LAN1",
+                        "host_net_uuid": UUID_A,
+                        "uplink": {
+                            "interface": "vlan3",
+                            "parent": "en7",
+                            "vlan_id": 20,
+                        },
+                    }]
+                }
+                self.write_config(changed)
+
+        result, run_addm, _ = self.run_apply(change_during_post_discovery)
 
         self.assertEqual(result.status, "UNVERIFIED")
         self.assertEqual(self.read_state().status, "INHIBITED")
@@ -463,6 +526,7 @@ class DynamicPolicyTests(unittest.TestCase):
                 [CONFIG], [], self.lock_path, self.state_directory, self.root,
                 self.owner_uid, self.owner_gid,
                 planning_state_reader=planning_reader,
+                configuration_revalidator=self.configuration_revalidator,
             )[CONFIG.name]
 
         self.assert_blocked_before_mutation(result, run_addm)
@@ -529,6 +593,7 @@ class DynamicPolicyTests(unittest.TestCase):
                 [CONFIG], [], self.lock_path, self.state_directory, self.root,
                 self.owner_uid, self.owner_gid,
                 planning_state_reader=planning_reader,
+                configuration_revalidator=self.configuration_revalidator,
             )[CONFIG.name]
 
         self.assertEqual(read_count, 4)
@@ -592,6 +657,106 @@ class DynamicPolicyTests(unittest.TestCase):
             result = MODULE.main(arguments)
         self.assertEqual(result, 4)
         self.assertIn("Executor state was not changed", errors.getvalue())
+        self.assertEqual(self.read_state().status, "READY")
+        self.assertIsNone(self.read_guard())
+
+    def test_startup_canonical_config_errors_inhibit_and_recovery_stays_blocked(self):
+        self.initialize()
+        for kind in ("missing", "mode", "invalid-json"):
+            with self.subTest(kind=kind):
+                if self.read_state().status == "INHIBITED":
+                    MODULE.clear_executor_inhibition(
+                        "reset between startup config cases",
+                        self.state_directory,
+                        self.root,
+                        self.owner_uid,
+                        self.owner_gid,
+                    )
+                self.write_config()
+                if kind == "missing":
+                    self.config_path.unlink()
+                elif kind == "mode":
+                    self.config_path.chmod(0o644)
+                else:
+                    self.write_config(raw="{bad json")
+
+                def validate_root_file(path, description, **_kwargs):
+                    if Path(path) != self.config_path:
+                        return
+                    if not self.config_path.is_file():
+                        raise ValueError("configuration is missing")
+                    if self.config_path.stat().st_mode & 0o777 != 0o600:
+                        raise PermissionError("configuration mode must be 0600")
+
+                errors = io.StringIO()
+                with patch.object(
+                    MODULE, "validate_root_controlled_file",
+                    side_effect=validate_root_file,
+                ), patch.object(
+                    MODULE.os, "geteuid", return_value=self.owner_uid
+                ), patch.object(
+                    MODULE, "run_ifconfig_addm"
+                ) as run_addm, contextlib.redirect_stderr(errors):
+                    result = MODULE.main([
+                        "--inventory-policy", str(self.policy_path),
+                        "--config", str(self.config_path),
+                        "--apply",
+                    ])
+                self.assertEqual(result, 3)
+                self.assertIn("BLOCK:", errors.getvalue())
+                self.assertEqual(self.read_state().status, "INHIBITED")
+                self.assertIsNone(self.read_guard())
+                run_addm.assert_not_called()
+
+                self.write_config()
+                with patch.object(
+                    MODULE.os, "geteuid", return_value=self.owner_uid
+                ), patch.object(
+                    MODULE, "run_ifconfig_addm"
+                ) as run_addm, contextlib.redirect_stderr(io.StringIO()):
+                    retry = MODULE.main([
+                        "--inventory-policy", str(self.policy_path),
+                        "--config", str(self.config_path),
+                        "--apply",
+                    ])
+                self.assertEqual(retry, 1)
+                self.assertEqual(self.read_state().status, "INHIBITED")
+                run_addm.assert_not_called()
+
+    def test_invalid_config_dry_run_is_blocked_without_state_change(self):
+        self.initialize()
+        self.write_config(raw="{bad json")
+        errors = io.StringIO()
+        with patch.object(
+            MODULE.os, "geteuid", return_value=self.owner_uid
+        ), contextlib.redirect_stderr(errors):
+            result = MODULE.main([
+                "--inventory-policy", str(self.policy_path),
+                "--config", str(self.config_path),
+                "--dry-run",
+            ])
+
+        self.assertEqual(result, 3)
+        self.assertIn("configuration is invalid", errors.getvalue())
+        self.assertEqual(self.read_state().status, "READY")
+        self.assertIsNone(self.read_guard())
+
+    def test_invalid_custom_apply_config_is_cli_error_without_inhibition(self):
+        self.initialize()
+        custom_path = self.root / "manual-networks.json"
+        custom_path.write_text("{bad json", encoding="utf-8")
+        errors = io.StringIO()
+        with patch.object(
+            MODULE.os, "geteuid", return_value=self.owner_uid
+        ), contextlib.redirect_stderr(errors):
+            result = MODULE.main([
+                "--inventory-policy", str(self.policy_path),
+                "--config", str(custom_path),
+                "--apply",
+            ])
+
+        self.assertEqual(result, 4)
+        self.assertIn("configuration is invalid", errors.getvalue())
         self.assertEqual(self.read_state().status, "READY")
         self.assertIsNone(self.read_guard())
 
