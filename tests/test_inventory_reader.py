@@ -545,7 +545,7 @@ class InventoryCliTests(unittest.TestCase):
                 exit_code = MODULE.main(
                     [
                         "--inventory-policy",
-                        "/tmp/inventory-policy.json",
+                        str(MODULE.INVENTORY_POLICY_PATH),
                         "--config",
                         str(config_path),
                         "--dry-run",
@@ -582,7 +582,7 @@ class InventoryCliTests(unittest.TestCase):
                 exit_code = MODULE.main(
                     [
                         "--inventory-policy",
-                        "/tmp/inventory-policy.json",
+                        str(MODULE.INVENTORY_POLICY_PATH),
                         "--config",
                         str(config_path),
                         "--dry-run",
@@ -613,7 +613,7 @@ class InventoryCliTests(unittest.TestCase):
                 exit_code = MODULE.main(
                     [
                         "--inventory-policy",
-                        "/tmp/inventory-policy.json",
+                        str(MODULE.INVENTORY_POLICY_PATH),
                         "--config",
                         str(config_path),
                         "--dry-run",
@@ -651,7 +651,7 @@ class InventoryCliTests(unittest.TestCase):
                     exit_code = MODULE.main(
                         [
                             "--inventory-policy",
-                            "/tmp/inventory-policy.json",
+                            str(MODULE.INVENTORY_POLICY_PATH),
                             "--config",
                             str(config_path),
                             "--dry-run",
@@ -692,13 +692,17 @@ class InventoryCliTests(unittest.TestCase):
                 return_value=MODULE.InventoryPolicy(
                     TEST_COLLECTOR_UID, MODULE.INVENTORY_PATH, 60
                 ),
-            ), patch.object(MODULE, "apply_networks") as apply_networks, contextlib.redirect_stderr(
-                error_output
-            ):
+            ), patch.object(
+                MODULE,
+                "inhibit_for_startup_policy_failure",
+                return_value="persistent inhibition recorded",
+            ), patch.object(
+                MODULE, "apply_networks"
+            ) as apply_networks, contextlib.redirect_stderr(error_output):
                 exit_code = MODULE.main(
                     [
                         "--inventory-policy",
-                        "/tmp/inventory-policy.json",
+                        str(MODULE.INVENTORY_POLICY_PATH),
                         "--config",
                         str(config_path),
                         "--apply",
@@ -740,7 +744,7 @@ class InventoryCliTests(unittest.TestCase):
                 exit_code = MODULE.main(
                     [
                         "--inventory-policy",
-                        "/tmp/inventory-policy.json",
+                        str(MODULE.INVENTORY_POLICY_PATH),
                         "--config",
                         str(config_path),
                         "--apply",
@@ -788,7 +792,7 @@ class InventoryCliTests(unittest.TestCase):
                 exit_code = MODULE.main(
                     [
                         "--inventory-policy",
-                        "/tmp/inventory-policy.json",
+                        str(MODULE.INVENTORY_POLICY_PATH),
                         "--config",
                         str(config_path),
                         "--apply",

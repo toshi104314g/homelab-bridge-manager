@@ -819,13 +819,87 @@ def validate_inventory_policy_match(policy, networks, configs):
         )
 
 
-def make_inventory_planning_state_reader(policy, configs):
+def inventory_policy_fingerprint(policy):
+    allowed_networks = None
+    if policy.allowed_networks is not None:
+        allowed_networks = tuple(
+            sorted(
+                (host_net_uuid, tuple(sorted(macs)))
+                for host_net_uuid, macs in policy.allowed_networks.items()
+            )
+        )
+    return (
+        policy.schema_version,
+        policy.collector_uid,
+        os.fspath(policy.inventory_path),
+        policy.maximum_age_seconds,
+        allowed_networks,
+    )
+
+
+def network_config_fingerprint(configs):
+    return tuple(
+        sorted(
+            (
+                config.name,
+                config.host_net_uuid,
+                config.interface,
+                config.parent,
+                config.vlan_id,
+            )
+            for config in configs
+        )
+    )
+
+
+def make_inventory_planning_state_reader(
+    policy, configs, policy_path=None, config_path=None
+):
+    initial_policy_fingerprint = inventory_policy_fingerprint(policy)
+    initial_config_fingerprint = network_config_fingerprint(configs)
     initial_identity = None
 
     def read_inventory_state(vm_directories, current_configs):
         nonlocal initial_identity
-        networks = read_inventory(policy)
-        validate_inventory_policy_match(policy, networks, current_configs)
+        current_policy = policy
+        if policy_path is not None:
+            try:
+                current_policy = load_inventory_policy(policy_path)
+            except (InventoryBlocked, OSError, ValueError) as error:
+                raise InventoryBlocked(
+                    f"inventory policy could not be revalidated: {error}"
+                ) from error
+            if (
+                inventory_policy_fingerprint(current_policy)
+                != initial_policy_fingerprint
+            ):
+                raise InventoryBlocked("inventory policy changed during Apply")
+
+        if config_path is not None:
+            try:
+                validate_root_controlled_file(
+                    config_path,
+                    "configuration",
+                    expected_mode=0o600,
+                    expected_gid=ROOT_GID,
+                )
+                current_file_configs = load_network_config(config_path)
+            except (OSError, ValueError, RecursionError) as error:
+                raise InventoryBlocked(
+                    f"network configuration could not be revalidated: {error}"
+                ) from error
+            if (
+                network_config_fingerprint(current_file_configs)
+                != initial_config_fingerprint
+            ):
+                raise InventoryBlocked(
+                    "network configuration changed during Apply"
+                )
+
+        networks = read_inventory(current_policy)
+        validate_inventory_policy_match(
+            current_policy, networks, current_configs
+        )
         identity = _inventory_identity_fingerprint(networks)
         if initial_identity is not None and identity != initial_identity:
             raise InventoryIdentityChanged(
@@ -2225,6 +2299,33 @@ def clear_executor_inhibition(
             ) from error
 
 
+def inhibit_for_startup_policy_failure(reason):
+    with exclusive_apply_lock():
+        current_state = read_executor_state()
+        current_guard = read_transaction_guard()
+        if current_state.status == "INHIBITED":
+            return "persistent inhibition is already active"
+        if current_state.status != "READY":
+            return (
+                f"executor state is {current_state.status}; "
+                "state was not changed"
+            )
+        if current_guard is not None:
+            return "transaction guard is present; state was not changed"
+        _persist_executor_state(
+            _make_executor_state(
+                "INHIBITED",
+                f"Inventory Policy precondition failed before Apply: {reason}",
+            ),
+            EXECUTOR_STATE_DIRECTORY,
+            HOMELAB_MANAGER_DIRECTORY,
+            ROOT_UID,
+            ROOT_GID,
+            expected_current_status="READY",
+        )
+    return "persistent inhibition recorded"
+
+
 def mark_following_networks_aborted(configs, start_index, results):
     for config in configs[start_index:]:
         results[config.name] = ExecutionResult(
@@ -3038,6 +3139,13 @@ def main(argv=None):
                 file=sys.stderr,
             )
             return 4
+        if args.inventory_policy != INVENTORY_POLICY_PATH:
+            print(
+                "BLOCK: --inventory-policy must use the fixed path "
+                f"{INVENTORY_POLICY_PATH}; Executor state was not changed",
+                file=sys.stderr,
+            )
+            return 4
         try:
             validate_root_controlled_file(
                 Path(__file__),
@@ -3051,17 +3159,51 @@ def main(argv=None):
                 expected_mode=0o600,
                 expected_gid=ROOT_GID,
             )
-            inventory_policy = load_inventory_policy(args.inventory_policy)
         except (InventoryBlocked, OSError, ValueError) as error:
             print(
                 f"BLOCK: inventory mode precondition failed: {error}",
                 file=sys.stderr,
             )
             return 3
+
+        try:
+            inventory_policy = load_inventory_policy(args.inventory_policy)
+        except (InventoryBlocked, OSError, ValueError) as error:
+            reason = f"inventory policy precondition failed: {error}"
+            if args.apply:
+                try:
+                    disposition = inhibit_for_startup_policy_failure(str(error))
+                except (
+                    LockUnavailable,
+                    OSError,
+                    ValueError,
+                    ExecutorStateError,
+                ) as state_error:
+                    disposition = (
+                        "persistent inhibition could not be recorded: "
+                        f"{state_error}"
+                    )
+                reason += f"; {disposition}"
+            print(f"BLOCK: {reason}", file=sys.stderr)
+            return 3
         if args.apply and inventory_policy.schema_version != 2:
+            try:
+                disposition = inhibit_for_startup_policy_failure(
+                    "Inventory Apply requires a schema-version-2 allowlist policy"
+                )
+            except (
+                LockUnavailable,
+                OSError,
+                ValueError,
+                ExecutorStateError,
+            ) as error:
+                disposition = (
+                    "persistent inhibition could not be recorded: "
+                    f"{error}"
+                )
             print(
                 "BLOCK: Inventory Apply requires a schema-version-2 "
-                "allowlist policy",
+                f"allowlist policy; {disposition}",
                 file=sys.stderr,
             )
             return 3
@@ -3092,7 +3234,10 @@ def main(argv=None):
                     )
                     return 3
                 planning_state_reader = make_inventory_planning_state_reader(
-                    inventory_policy, configs
+                    inventory_policy,
+                    configs,
+                    policy_path=args.inventory_policy,
+                    config_path=args.config,
                 )
                 results = apply_networks(
                     configs,
