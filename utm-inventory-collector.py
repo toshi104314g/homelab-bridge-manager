@@ -122,14 +122,20 @@ def collect_inventory(vm_directories):
                         f"{config_path}: invalid Host NIC MacAddress {mac!r}"
                     )
                     continue
-                previous_uuid = mac_owners.get(normalized_mac)
-                if previous_uuid and previous_uuid != normalized_uuid:
+                previous = mac_owners.get(normalized_mac)
+                if previous is not None:
+                    previous_uuid, previous_path = previous
+                    detail = (
+                        "is associated with multiple HostNetUuid values"
+                        if previous_uuid != normalized_uuid
+                        else "is used by distinct Host NICs"
+                    )
                     errors.append(
-                        f"{config_path}: MAC {normalized_mac} is associated "
-                        f"with multiple HostNetUuid values"
+                        f"{config_path}: MAC {normalized_mac} {detail}; "
+                        f"previously seen in {previous_path}"
                     )
                     continue
-                mac_owners[normalized_mac] = normalized_uuid
+                mac_owners[normalized_mac] = (normalized_uuid, config_path)
                 networks.setdefault(normalized_uuid, set()).add(normalized_mac)
 
     return {

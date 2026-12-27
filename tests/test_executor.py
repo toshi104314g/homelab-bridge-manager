@@ -371,7 +371,7 @@ class ExecutorTests(unittest.TestCase):
             "en7",
             30,
         )
-        states = [make_state(), make_state(), make_state(), make_state()]
+        states = [make_state() for _ in range(5)]
         state_reads = [(*state, VALID_INDICES) for state in states]
         with tempfile.TemporaryDirectory() as temp_dir:
             temp_path = Path(temp_dir)
@@ -402,7 +402,7 @@ class ExecutorTests(unittest.TestCase):
         self.assertEqual(results[CONFIG.name].status, "UNVERIFIED")
         self.assertEqual(results[second_config.name].status, "ABORTED")
         self.assertIn("previous network", results[second_config.name].reason)
-        self.assertEqual(read_state.call_count, 4)
+        self.assertEqual(read_state.call_count, 5)
         run_addm.assert_called_once_with("bridge100", "vlan2")
 
     def test_post_execution_ifindex_change_is_unverified(self):

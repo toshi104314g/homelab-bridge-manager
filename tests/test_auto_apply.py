@@ -18,8 +18,10 @@ SPEC.loader.exec_module(MODULE)
 
 
 UUID_A = "12345678-1234-1234-1234-123456789ABC"
+UUID_B = "87654321-4321-4321-4321-CBA987654321"
 MAC_A = "aa:bb:cc:dd:ee:01"
 MAC_B = "aa:bb:cc:dd:ee:02"
+MAC_C = "aa:bb:cc:dd:ee:03"
 CONFIG = MODULE.NetworkConfig("Mgmt-LAN1", UUID_A, "vlan2", "en7", 20)
 NETWORKS = {UUID_A: {MAC_A}}
 VALID_INDICES = {
@@ -46,6 +48,30 @@ def make_planning_state(members=None):
         MODULE.resolve_discovery(NETWORKS, snapshot),
         VALID_INDICES,
     )
+
+
+def make_multi_planning_state(applied=False):
+    networks = {UUID_A: {MAC_A, MAC_B}, UUID_B: {MAC_C}}
+    indices = {
+        "bridge100": 100, "bridge101": 101, "vlan2": 20, "vlan3": 30,
+        "en7": 7, "vmenet0": 50, "vmenet1": 51,
+    }
+    snapshot = MODULE.InterfaceSnapshot(
+        interfaces=set(indices),
+        bridge_members={
+            "bridge100": {"vmenet0", *({"vlan2"} if applied else set())},
+            "bridge101": {"vmenet1"},
+        },
+        fdb_entries={
+            "bridge100": [MODULE.FdbEntry(MAC_A, 1, "vmenet0", 300)],
+            "bridge101": [MODULE.FdbEntry(MAC_C, 1, "vmenet1", 300)],
+        },
+        vlans={
+            "vlan2": MODULE.VlanInfo(20, "en7"),
+            "vlan3": MODULE.VlanInfo(30, "en7"),
+        },
+    )
+    return networks, snapshot, MODULE.resolve_discovery(networks, snapshot), indices
 
 
 class AutoApplyTests(unittest.TestCase):
@@ -129,6 +155,17 @@ class AutoApplyTests(unittest.TestCase):
         self.config_path.write_text(raw, encoding="utf-8")
         self.config_path.chmod(mode)
 
+    def multi_documents(self):
+        policy = self.policy_document()
+        policy["allowed_networks"].append({"uuid": UUID_B, "macs": [MAC_C]})
+        config = self.config_document()
+        config["networks"].append({
+            "name": "Mgmt-LAN2",
+            "host_net_uuid": UUID_B,
+            "uplink": {"interface": "vlan3", "parent": "en7", "vlan_id": 30},
+        })
+        return policy, config
+
     def initialize(self):
         MODULE.initialize_executor_state(
             self.state_directory,
@@ -195,6 +232,95 @@ class AutoApplyTests(unittest.TestCase):
             self.owner_uid,
             self.owner_gid,
         )
+
+    def test_multi_auto_apply_reports_targets_and_defers_second_add(self):
+        policy, config = self.multi_documents()
+        self.write_policy(policy)
+        self.write_config(config)
+        self.enable()
+        status = io.StringIO()
+        with contextlib.redirect_stdout(status):
+            self.assertEqual(MODULE.main(["--auto-status"]), 0)
+        self.assertIn(f"Mgmt-LAN1 ({UUID_A})", status.getvalue())
+        self.assertIn(f"Mgmt-LAN2 ({UUID_B})", status.getvalue())
+        self.assertIn("EFFECTIVE: ENABLED", status.getvalue())
+
+        before, after = make_multi_planning_state(), make_multi_planning_state(True)
+        states = iter([before, before, before, before, after, after])
+
+        def reader_factory(_policy, _configs, configuration_revalidator=None):
+            return lambda _dirs, _current: next(states)
+
+        output = io.StringIO()
+        with patch.object(
+            MODULE, "make_inventory_planning_state_reader", side_effect=reader_factory
+        ), patch.object(
+            MODULE, "read_inventory", return_value={UUID_A: {MAC_A, MAC_B}, UUID_B: {MAC_C}}
+        ), patch.object(
+            MODULE, "run_ifconfig_addm",
+            return_value=subprocess.CompletedProcess([], 0, "", ""),
+        ) as command, contextlib.redirect_stdout(output):
+            code = MODULE.main(["--auto-apply"])
+
+        self.assertEqual(code, 5)
+        command.assert_called_once_with("bridge100", "vlan2")
+        self.assertIn("Mgmt-LAN1: APPLIED [ADD]", output.getvalue())
+        self.assertIn("Mgmt-LAN2: DEFERRED [ADD]", output.getvalue())
+        self.assertEqual(self.read_state().status, "READY")
+        self.assertIsNone(self.read_guard())
+
+    def test_adding_authorized_policy_target_stales_config_authorization(self):
+        policy, config = self.multi_documents()
+        self.write_policy(policy)
+        self.enable()
+        self.write_config(config)
+
+        code, _output, errors, command = self.run_auto_apply()
+        self.assertEqual(code, 3)
+        self.assertIn("authorized fingerprint", errors)
+        command.assert_not_called()
+        self.assertEqual(self.read_state().status, "INHIBITED")
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(MODULE.main(["--clear-inhibit", "reviewed"]), 0)
+        self.assertIsNone(MODULE.read_auto_apply_authorization())
+        code, output, _errors, command = self.run_auto_apply()
+        self.assertEqual(code, 0)
+        self.assertIn("authorization absent", output)
+        command.assert_not_called()
+
+    def test_multi_enable_rejects_empty_mac_allowlist(self):
+        policy, config = self.multi_documents()
+        policy["allowed_networks"][1]["macs"] = []
+        self.write_policy(policy)
+        self.write_config(config)
+        self.initialize()
+        with self.assertRaisesRegex(MODULE.InventoryBlocked, "non-empty"):
+            MODULE.enable_auto_apply("approved")
+        self.assertIsNone(MODULE.read_auto_apply_authorization())
+        self.assertIsNone(self.read_guard())
+
+    def test_disabled_status_lists_all_targets(self):
+        policy, config = self.multi_documents()
+        self.write_policy(policy)
+        self.write_config(config)
+        self.initialize()
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            self.assertEqual(MODULE.main(["--auto-status"]), 0)
+        self.assertIn("AUTHORIZATION: DISABLED", output.getvalue())
+        self.assertIn(UUID_A, output.getvalue())
+        self.assertIn(UUID_B, output.getvalue())
+
+    def test_status_shows_ineffective_authorization_if_targets_are_invalid(self):
+        self.enable()
+        self.write_config(raw="{invalid")
+        output, errors = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(output), contextlib.redirect_stderr(errors):
+            code = MODULE.main(["--auto-status"])
+        self.assertEqual(code, 3)
+        self.assertIn("AUTHORIZATION: PRESENT", output.getvalue())
+        self.assertIn("EFFECTIVE: DISABLED", output.getvalue())
+        self.assertIn("managed targets could not be validated", errors.getvalue())
 
     @contextlib.contextmanager
     def lock_fault(self, *, unlock=False, close=False, acquire=False):

@@ -52,7 +52,6 @@ class UTMInventoryCollectorTests(unittest.TestCase):
                 root_b / "vm-b.utm",
                 [
                     host_network(UUID_A, MAC_B),
-                    host_network(UUID_A, MAC_A),
                 ],
             )
 
@@ -66,6 +65,45 @@ class UTMInventoryCollectorTests(unittest.TestCase):
             [{"uuid": UUID_A, "macs": [MAC_A, MAC_B]}],
         )
         self.assertEqual(inventory["errors"], [])
+
+    def test_same_config_reached_through_multiple_roots_is_not_duplicate(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            bundle = root / "vm.utm"
+            write_vm_config(bundle, [host_network(UUID_A, MAC_A)])
+            alias = root / "alias"
+            alias.symlink_to(root, target_is_directory=True)
+
+            inventory = MODULE.collect_inventory(
+                [root, alias, bundle, bundle / "config.plist"]
+            )
+
+        self.assertTrue(inventory["complete"])
+        self.assertEqual(inventory["networks"], [{"uuid": UUID_A, "macs": [MAC_A]}])
+
+    def test_duplicate_mac_in_distinct_nics_in_same_config_is_incomplete(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            write_vm_config(
+                root / "vm.utm",
+                [host_network(UUID_A, MAC_A), host_network(UUID_A, MAC_A.upper())],
+            )
+
+            inventory = MODULE.collect_inventory([root])
+
+        self.assertFalse(inventory["complete"])
+        self.assertIn("duplicate Host NIC MAC", inventory["errors"][0])
+
+    def test_duplicate_mac_in_distinct_configs_for_same_uuid_is_incomplete(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            write_vm_config(root / "vm-a.utm", [host_network(UUID_A, MAC_A)])
+            write_vm_config(root / "vm-b.utm", [host_network(UUID_A, MAC_A)])
+
+            inventory = MODULE.collect_inventory([root])
+
+        self.assertFalse(inventory["complete"])
+        self.assertIn("distinct Host NICs", inventory["errors"][0])
 
     def test_invalid_uuid_and_mac_make_inventory_incomplete(self):
         with tempfile.TemporaryDirectory() as temp_dir:

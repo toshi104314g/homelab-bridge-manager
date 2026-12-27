@@ -65,6 +65,19 @@ class ValidationTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "invalid MacAddress"):
                 MODULE.get_vm_networks([Path(temp_dir)], strict=True)
 
+    def test_strict_direct_discovery_rejects_distinct_nics_with_same_mac(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            for name in ("first.utm", "second.utm"):
+                bundle = Path(temp_dir) / name
+                bundle.mkdir()
+                with (bundle / "config.plist").open("wb") as config_file:
+                    plistlib.dump({"Network": [{
+                        "Mode": "Host", "HostNetUuid": UUID_A,
+                        "MacAddress": "aa:bb:cc:dd:ee:01",
+                    }]}, config_file)
+            with self.assertRaisesRegex(ValueError, "duplicate Host NIC MAC"):
+                MODULE.get_vm_networks([Path(temp_dir)], strict=True)
+
     def test_strict_vm_discovery_ignores_valid_non_host_nic(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             bundle = Path(temp_dir) / "vm.utm"

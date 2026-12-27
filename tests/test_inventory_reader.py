@@ -758,7 +758,7 @@ class InventoryCliTests(unittest.TestCase):
         )
         get_vm_networks.assert_not_called()
 
-    def test_inventory_apply_rejects_multiple_networks(self):
+    def test_inventory_apply_passes_multiple_networks_to_shared_executor(self):
         policy = MODULE.InventoryPolicy(
             TEST_COLLECTOR_UID,
             MODULE.INVENTORY_PATH,
@@ -779,15 +779,21 @@ class InventoryCliTests(unittest.TestCase):
             }
             config_data["networks"].append(second)
             config_path.write_text(json.dumps(config_data), encoding="utf-8")
-            error_output = io.StringIO()
+            output = io.StringIO()
             with patch.object(MODULE.os, "geteuid", return_value=0), patch.object(
                 MODULE, "validate_root_controlled_file"
             ), patch.object(
                 MODULE, "validate_apply_paths"
             ), patch.object(
                 MODULE, "load_inventory_policy", return_value=policy
-            ), patch.object(MODULE, "apply_networks") as apply_networks, contextlib.redirect_stderr(
-                error_output
+            ), patch.object(
+                MODULE, "apply_networks",
+                return_value={
+                    "Mgmt-LAN1": MODULE.ExecutionResult("SKIPPED", "noop", plan_action="NOOP"),
+                    "Mgmt-LAN2": MODULE.ExecutionResult("SKIPPED", "noop", plan_action="NOOP"),
+                },
+            ) as apply_networks, contextlib.redirect_stdout(
+                output
             ):
                 exit_code = MODULE.main(
                     [
@@ -799,9 +805,56 @@ class InventoryCliTests(unittest.TestCase):
                     ]
                 )
 
-        self.assertEqual(exit_code, 3)
-        self.assertIn("exactly one", error_output.getvalue())
-        apply_networks.assert_not_called()
+        self.assertEqual(exit_code, 0)
+        self.assertEqual(len(apply_networks.call_args.args[0]), 2)
+        self.assertIn("APPLY Mgmt-LAN2", output.getvalue())
+
+    def test_startup_persistence_failure_is_aborted_for_each_block_path(self):
+        for failure in ("policy", "schema", "config-mode", "config-json"):
+            with self.subTest(failure=failure), tempfile.TemporaryDirectory() as temp_dir:
+                config_path = self.write_network_config(temp_dir)
+                policy = MODULE.InventoryPolicy(
+                    TEST_COLLECTOR_UID, MODULE.INVENTORY_PATH, 60,
+                    schema_version=1 if failure == "schema" else 2,
+                    allowed_networks={UUID_A: {MAC_A}},
+                )
+
+                def validate(_path, description, **_kwargs):
+                    if failure == "config-mode" and description == "configuration":
+                        raise PermissionError("configuration mode")
+
+                policy_result = (
+                    MODULE.InventoryBlocked("invalid policy")
+                    if failure == "policy" else policy
+                )
+                errors = io.StringIO()
+                with patch.object(MODULE.os, "geteuid", return_value=0), patch.object(
+                    MODULE, "NETWORK_CONFIG_PATH", config_path
+                ), patch.object(
+                    MODULE, "validate_root_controlled_file", side_effect=validate
+                ), patch.object(
+                    MODULE, "validate_apply_paths"
+                ), patch.object(
+                    MODULE, "load_inventory_policy",
+                    side_effect=policy_result if isinstance(policy_result, Exception) else None,
+                    return_value=policy,
+                ), patch.object(
+                    MODULE, "load_network_config",
+                    side_effect=ValueError("invalid config") if failure == "config-json" else None,
+                ), patch.object(
+                    MODULE, "inhibit_for_startup_apply_failure",
+                    side_effect=MODULE.ExecutorStateError("disk failure"),
+                ), patch.object(
+                    MODULE, "run_ifconfig_addm"
+                ) as command, contextlib.redirect_stderr(errors):
+                    code = MODULE.main([
+                        "--inventory-policy", str(MODULE.INVENTORY_POLICY_PATH),
+                        "--config", str(config_path), "--apply",
+                    ])
+                self.assertEqual(code, 1)
+                self.assertIn("ABORTED", errors.getvalue())
+                self.assertIn("disk failure", errors.getvalue())
+                command.assert_not_called()
 
     def test_inventory_mode_requires_root(self):
         with tempfile.TemporaryDirectory() as temp_dir:

@@ -16,7 +16,7 @@ import stat
 import subprocess
 import sys
 import uuid as uuid_module
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Dict, List, Optional, Set
 
@@ -145,6 +145,10 @@ class ExecutionResult:
     bridge: Optional[str] = None
     plan_action: Optional[str] = None
     state_error: Optional[str] = None
+    selected: bool = False
+    attempted: bool = False
+    final_state: str = "UNKNOWN"
+    final_guard: str = "UNKNOWN"
 
 
 class LockUnavailable(Exception):
@@ -247,6 +251,7 @@ def config_files(vm_directories, strict=False):
 
 def get_vm_networks(vm_directories, strict=False):
     networks = {}
+    seen_macs = {}
     for config_path in config_files(vm_directories, strict=strict):
         with config_path.open("rb") as config_file:
             data = plistlib.load(config_file)
@@ -285,7 +290,14 @@ def get_vm_networks(vm_directories, strict=False):
                     )
                 continue
 
-            networks.setdefault(host_net_uuid, set()).add(mac.lower())
+            mac = mac.lower()
+            if strict and mac in seen_macs:
+                raise ValueError(
+                    f"duplicate Host NIC MAC {mac} in {config_path}; "
+                    f"previously seen in {seen_macs[mac]}"
+                )
+            seen_macs[mac] = config_path
+            networks.setdefault(host_net_uuid, set()).add(mac)
     return networks
 
 
@@ -575,30 +587,31 @@ def load_network_config(config_path):
 
 
 def plan_network(config, networks, discovery, snapshot):
-    if not discovery.complete:
-        return PlanResult(
-            "WAIT",
-            "discovery is incomplete: " + "; ".join(discovery.errors),
-        )
-
-    if config.interface not in snapshot.interfaces:
-        return PlanResult("WAIT", f"uplink {config.interface} is not present")
-
     vlan_info = snapshot.vlans.get(config.interface)
-    if vlan_info is None:
-        return PlanResult("WAIT", f"VLAN information for {config.interface} is unavailable")
-    if vlan_info.vlan_id != config.vlan_id:
+    if vlan_info is not None and vlan_info.vlan_id != config.vlan_id:
         return PlanResult(
             "BLOCK",
             f"{config.interface} has VLAN ID {vlan_info.vlan_id}, expected {config.vlan_id}",
         )
-    if vlan_info.parent != config.parent:
+    if vlan_info is not None and vlan_info.parent != config.parent:
         return PlanResult(
             "BLOCK",
             f"{config.interface} parent is {vlan_info.parent}, expected {config.parent}",
         )
-    if config.parent not in snapshot.interfaces:
-        return PlanResult("WAIT", f"parent interface {config.parent} is not present")
+    def prerequisite_wait():
+        if not discovery.complete:
+            return PlanResult(
+                "WAIT", "discovery is incomplete: " + "; ".join(discovery.errors)
+            )
+        if config.interface not in snapshot.interfaces:
+            return PlanResult("WAIT", f"uplink {config.interface} is not present")
+        if vlan_info is None:
+            return PlanResult(
+                "WAIT", f"VLAN information for {config.interface} is unavailable"
+            )
+        if config.parent not in snapshot.interfaces:
+            return PlanResult("WAIT", f"parent interface {config.parent} is not present")
+        return None
 
     connected_bridges = sorted(
         bridge
@@ -639,6 +652,9 @@ def plan_network(config, networks, discovery, snapshot):
             + ", ".join(candidates),
         )
     if not candidates:
+        waiting = prerequisite_wait()
+        if waiting is not None:
+            return waiting
         if connected_bridges:
             return PlanResult(
                 "WAIT",
@@ -689,15 +705,6 @@ def plan_network(config, networks, discovery, snapshot):
             bridge=bridge,
         )
 
-    unverified_ports = discovery.unverified_vmenet_ports.get(bridge, [])
-    if unverified_ports:
-        return PlanResult(
-            "WAIT",
-            f"{bridge} has vmenet ports with unverified HostNetUuid membership: "
-            + ", ".join(sorted(unverified_ports)),
-            bridge=bridge,
-        )
-
     unexpected_members = {
         member
         for member in members
@@ -718,6 +725,19 @@ def plan_network(config, networks, discovery, snapshot):
                 f"{config.interface} belongs to {current_bridge}, not {bridge}",
                 bridge=bridge,
             )
+
+    waiting = prerequisite_wait()
+    if waiting is not None:
+        return waiting
+    unverified_ports = discovery.unverified_vmenet_ports.get(bridge, [])
+    if unverified_ports:
+        return PlanResult(
+            "WAIT",
+            f"{bridge} has vmenet ports with unverified HostNetUuid membership: "
+            + ", ".join(sorted(unverified_ports)),
+            bridge=bridge,
+        )
+    if connected_bridges:
         return PlanResult(
             "NOOP",
             f"{config.interface} is already a member of the uniquely matched bridge",
@@ -729,6 +749,25 @@ def plan_network(config, networks, discovery, snapshot):
         f"{config.interface} is unassigned and {bridge} is the unique match",
         bridge=bridge,
     )
+
+
+def plan_networks(configs, networks, discovery, snapshot):
+    results = [
+        plan_network(config, networks, discovery, snapshot) for config in configs
+    ]
+    for bridge, members in snapshot.bridge_members.items():
+        attached = [
+            index for index, config in enumerate(configs)
+            if config.interface in members
+        ]
+        if len(attached) > 1:
+            names = ", ".join(configs[index].interface for index in attached)
+            for index in attached:
+                results[index] = PlanResult(
+                    "BLOCK", f"{bridge} contains multiple configured VLANs: {names}",
+                    bridge,
+                )
+    return results
 
 
 def format_plan(config, result):
@@ -757,9 +796,41 @@ def apply_exit_code(results):
         return 1
     if any(result.plan_action == "BLOCK" for result in results.values()):
         return 3
+    if any(result.status == "APPLIED" for result in results.values()) and any(
+        result.plan_action == "WAIT" or result.status == "DEFERRED"
+        for result in results.values()
+    ):
+        return 5
     if any(result.plan_action == "WAIT" for result in results.values()):
         return 2
     return 0
+
+
+def format_execution_summary(configs, results):
+    selected = [
+        config.name for config in configs if results[config.name].selected
+    ]
+    attempted = sum(results[config.name].attempted for config in configs)
+    verified = (
+        [
+            config.name for config in configs
+            if results[config.name].status == "APPLIED"
+        ]
+        if apply_exit_code(results) in {0, 5}
+        else []
+    )
+    pending = [
+        config.name for config in configs
+        if results[config.name].status == "DEFERRED"
+        or results[config.name].plan_action == "WAIT"
+    ]
+    first = results[configs[0].name]
+    return (
+        f"APPLY SUMMARY: selected={','.join(selected) or '-'}; "
+        f"attempted={attempted}; verified_changed={','.join(verified) or '-'}; "
+        f"pending={','.join(pending) or '-'}; "
+        f"final_state={first.final_state}; guard={first.final_guard}"
+    )
 
 
 def planner_exit_code(results):
@@ -819,10 +890,7 @@ def validate_inventory_policy_match(policy, networks, configs):
         raise InventoryBlocked(
             "Inventory Apply requires a schema-version-2 allowlist policy"
         )
-    if any(
-        config.host_net_uuid not in policy.allowed_networks
-        for config in configs
-    ):
+    if any(not policy.allowed_networks.get(config.host_net_uuid) for config in configs):
         raise InventoryBlocked(
             "configured network UUID is not present in inventory policy allowed_networks"
         )
@@ -1547,7 +1615,7 @@ def execution_fingerprint(
 
     fdb_entries = tuple(
         sorted(
-            (entry.mac, entry.port)
+            (entry.mac, entry.port, entry.vlan)
             for entry in snapshot.fdb_entries.get(bridge, [])
             if entry.mac in macs
             and entry.port in members
@@ -1624,6 +1692,29 @@ def verify_post_execution_fingerprint(before, after, config):
         bridge: set(members) for bridge, members in after.bridge_memberships
     }
     return actual_memberships == expected_memberships
+
+
+def other_networks_fingerprint(configs, selected, networks, snapshot, discovery):
+    identities = []
+    for config in configs:
+        if config == selected:
+            continue
+        macs = networks.get(config.host_net_uuid, set())
+        entries = tuple(sorted(
+            (bridge, entry.mac, entry.port, entry.vlan)
+            for bridge, bridge_entries in snapshot.fdb_entries.items()
+            for entry in bridge_entries
+            if entry.mac in macs and is_live_fdb_entry(entry)
+        ))
+        identities.append((
+            config.host_net_uuid,
+            config.interface in snapshot.interfaces,
+            config.parent in snapshot.interfaces,
+            snapshot.vlans.get(config.interface),
+            tuple(discovery.matches.get(config.host_net_uuid, [])),
+            entries,
+        ))
+    return _inventory_identity_fingerprint(networks), tuple(identities)
 
 
 @contextlib.contextmanager
@@ -2551,12 +2642,14 @@ def inhibit_for_startup_apply_failure(reason):
         if current_state.status == "INHIBITED":
             return "persistent inhibition is already active"
         if current_state.status != "READY":
-            return (
+            raise ExecutorStateError(
                 f"executor state is {current_state.status}; "
                 "state was not changed"
             )
         if current_guard is not None:
-            return "transaction guard is present; state was not changed"
+            raise ExecutorStateError(
+                "transaction guard is present; state was not changed"
+            )
         _persist_executor_state(
             _make_executor_state(
                 "INHIBITED",
@@ -2576,6 +2669,13 @@ def mark_following_networks_aborted(configs, start_index, results):
         results[config.name] = ExecutionResult(
             "ABORTED",
             "stopped after a previous network could not be safely completed",
+        )
+
+
+def mark_following_networks_blocked(configs, start_index, results):
+    for config in configs[start_index:]:
+        results[config.name] = ExecutionResult(
+            "SKIPPED", "a previous network returned BLOCK", plan_action="BLOCK"
         )
 
 
@@ -2601,12 +2701,47 @@ def apply_networks(
     state_owner_gid = ROOT_GID if state_owner_gid is None else state_owner_gid
     state_in_progress = False
     guard_active = False
+    final_state = "UNKNOWN"
+    final_guard = "UNKNOWN"
+    selected_config = None
+    attempted = set()
+    initial_other_fingerprint = None
     planning_state_reader = (
         planning_state_reader or read_consistent_planning_state
     )
 
     def read_planning_state():
-        return planning_state_reader(vm_directories, configs)
+        planning = planning_state_reader(vm_directories, configs)
+        if selected_config is not None and len(configs) > 1:
+            networks, snapshot, discovery, _indices = planning
+            plans = plan_networks(configs, networks, discovery, snapshot)
+            blocks = [
+                f"{config.name}: {plan.reason}"
+                for config, plan in zip(configs, plans)
+                if plan.action == "BLOCK"
+            ]
+            if blocks:
+                raise InventoryBlocked("; ".join(blocks))
+            if other_networks_fingerprint(
+                configs, selected_config, networks, snapshot, discovery
+            ) != initial_other_fingerprint:
+                raise InventoryIdentityChanged(
+                    "another managed network's identity changed during Apply"
+                )
+        return planning
+
+    def finish(current_results):
+        return {
+            name: replace(
+                result,
+                selected=selected_config is not None
+                and selected_config.name == name,
+                attempted=name in attempted,
+                final_state=final_state,
+                final_guard=final_guard,
+            )
+            for name, result in current_results.items()
+        }
 
     def revalidate_configuration(phase):
         if configuration_revalidator is None:
@@ -2617,14 +2752,20 @@ def apply_networks(
             raise InventoryBlocked(f"{phase}: {error}") from error
 
     def persist_state(status, reason, expected_current_status=None):
-        _persist_executor_state(
-            _make_executor_state(status, reason),
-            state_directory,
-            state_parent_directory,
-            state_owner_uid,
-            state_owner_gid,
-            expected_current_status=expected_current_status,
-        )
+        nonlocal final_state
+        try:
+            _persist_executor_state(
+                _make_executor_state(status, reason),
+                state_directory,
+                state_parent_directory,
+                state_owner_uid,
+                state_owner_gid,
+                expected_current_status=expected_current_status,
+            )
+        except ExecutorStateError:
+            final_state = "UNKNOWN"
+            raise
+        final_state = status
 
     def inhibit_after_failure(reason):
         persisted_reason, _persisted = inhibit_after_failure_with_status(reason)
@@ -2670,6 +2811,7 @@ def apply_networks(
                 state_owner_uid,
                 state_owner_gid,
             )
+            final_state = current_state.status
             if current_state.status != "READY":
                 raise ExecutorStateError(
                     f"state is {current_state.status}; administrator action "
@@ -2681,6 +2823,7 @@ def apply_networks(
                 state_owner_uid,
                 state_owner_gid,
             )
+            final_guard = "PRESENT" if current_guard is not None else "ABSENT"
             if current_guard is not None:
                 raise ExecutorStateError(
                     "transaction guard is present; administrator action is "
@@ -2695,23 +2838,23 @@ def apply_networks(
                     interface_indices,
                 ) = read_planning_state()
             except InventoryWait as error:
-                return {
+                return finish({
                     config.name: ExecutionResult(
                         "SKIPPED",
                         f"inventory is unavailable: {error}",
                         plan_action="WAIT",
                     )
                     for config in configs
-                }
+                })
             except InventoryIdentityChanged as error:
-                return {
+                return finish({
                     config.name: ExecutionResult(
                         "ABORTED",
                         f"inventory identity changed before Apply: {error}",
                         plan_action="ADD",
                     )
                     for config in configs
-                }
+                })
             except InventoryBlocked as error:
                 reason = (
                     "inventory was blocked before Apply: "
@@ -2728,24 +2871,21 @@ def apply_networks(
                         "; persistent inhibition could not be stored: "
                         f"{persist_error}"
                     )
-                    return {
+                    return finish({
                         config.name: ExecutionResult(
                             "ABORTED", reason, plan_action="BLOCK"
                         )
                         for config in configs
-                    }
-                return {
+                    })
+                return finish({
                     config.name: ExecutionResult(
                         "SKIPPED",
                         f"{reason}; persistent inhibition recorded",
                         plan_action="BLOCK",
                     )
                     for config in configs
-                }
-            initial_plans = [
-                plan_network(config, networks, discovery, snapshot)
-                for config in configs
-            ]
+                })
+            initial_plans = plan_networks(configs, networks, discovery, snapshot)
             blocked_plans = [
                 (config, plan)
                 for config, plan in zip(configs, initial_plans)
@@ -2771,7 +2911,7 @@ def apply_networks(
                         results[config.name] = ExecutionResult(
                             "ABORTED", reason
                         )
-                    return results
+                    return finish(results)
 
                 for config, plan in zip(configs, initial_plans):
                     if plan.action == "BLOCK":
@@ -2784,7 +2924,21 @@ def apply_networks(
                     results[config.name] = ExecutionResult(
                         "SKIPPED", reason, plan.bridge, plan.action
                     )
-                return results
+                return finish(results)
+
+            add_configs = sorted(
+                (
+                    config for config, plan in zip(configs, initial_plans)
+                    if plan.action == "ADD"
+                ),
+                key=lambda config: config.host_net_uuid,
+            )
+            if add_configs:
+                selected_config = add_configs[0]
+                if len(configs) > 1:
+                    initial_other_fingerprint = other_networks_fingerprint(
+                        configs, selected_config, networks, snapshot, discovery
+                    )
 
             for config_index, config in enumerate(configs):
                 initial_plan = initial_plans[config_index]
@@ -2794,6 +2948,14 @@ def apply_networks(
                         initial_plan.reason,
                         initial_plan.bridge,
                         initial_plan.action,
+                    )
+                    continue
+                if config != selected_config:
+                    results[config.name] = ExecutionResult(
+                        "DEFERRED",
+                        "another ADD candidate was selected for this run",
+                        initial_plan.bridge,
+                        "ADD",
                     )
                     continue
 
@@ -2833,7 +2995,7 @@ def apply_networks(
                             current_plan.bridge,
                             "BLOCK",
                         )
-                        mark_following_networks_aborted(
+                        mark_following_networks_blocked(
                             configs, config_index + 1, results
                         )
                         break
@@ -2891,7 +3053,7 @@ def apply_networks(
                         bridge,
                         "BLOCK",
                     )
-                    mark_following_networks_aborted(
+                    mark_following_networks_blocked(
                         configs, config_index + 1, results
                     )
                     break
@@ -2914,6 +3076,7 @@ def apply_networks(
                             state_owner_gid,
                         )
                     except ExecutorStateError as error:
+                        final_guard = "UNKNOWN"
                         results[config.name] = ExecutionResult(
                             "ABORTED",
                             "could not durably create transaction guard before "
@@ -2926,6 +3089,7 @@ def apply_networks(
                         )
                         break
                     guard_active = True
+                    final_guard = "PRESENT"
 
                 if not state_in_progress:
                     try:
@@ -2973,7 +3137,7 @@ def apply_networks(
                             final_plan.bridge,
                             "BLOCK",
                         )
-                        mark_following_networks_aborted(
+                        mark_following_networks_blocked(
                             configs, config_index + 1, results
                         )
                         break
@@ -3033,7 +3197,7 @@ def apply_networks(
                         bridge,
                         "BLOCK",
                     )
-                    mark_following_networks_aborted(
+                    mark_following_networks_blocked(
                         configs, config_index + 1, results
                     )
                     break
@@ -3053,10 +3217,45 @@ def apply_networks(
                     )
                     if inventory_revalidator is not None:
                         inventory_revalidator()
+                    if len(configs) > 1:
+                        (
+                            latest_networks,
+                            latest_snapshot,
+                            latest_discovery,
+                            latest_indices,
+                        ) = read_planning_state()
+                        latest_plan = plan_network(
+                            config, latest_networks, latest_discovery, latest_snapshot
+                        )
+                        if latest_plan.action == "WAIT":
+                            raise InventoryWait(latest_plan.reason)
+                        if latest_plan.action != "ADD" or latest_plan.bridge != bridge:
+                            raise InventoryIdentityChanged(
+                                f"selected target changed: {latest_plan.action} "
+                                f"({latest_plan.reason})"
+                            )
+                        if execution_fingerprint(
+                            config, bridge, latest_networks, latest_snapshot,
+                            latest_indices, configs,
+                        ) != initial_fingerprint:
+                            raise InventoryIdentityChanged(
+                                "interface or FDB identity changed before ifconfig"
+                            )
+                        revalidate_configuration(
+                            "Policy/configuration changed immediately before ifconfig"
+                        )
+                        if inventory_revalidator is not None:
+                            inventory_revalidator()
                 except InventoryWait as error:
                     results[config.name] = ExecutionResult(
                         "SKIPPED", f"inventory unavailable before ifconfig: {error}",
                         bridge, "WAIT",
+                    )
+                    continue
+                except (InventoryIdentityChanged, OSError, ValueError) as error:
+                    results[config.name] = ExecutionResult(
+                        "ABORTED", f"final all-target revalidation failed: {error}",
+                        bridge, "ADD",
                     )
                     continue
                 except InventoryBlocked as error:
@@ -3071,12 +3270,13 @@ def apply_networks(
                         bridge,
                         "BLOCK",
                     )
-                    mark_following_networks_aborted(
+                    mark_following_networks_blocked(
                         configs, config_index + 1, results
                     )
                     break
 
                 try:
+                    attempted.add(config.name)
                     command_result = run_ifconfig_addm(bridge, config.interface)
                 except subprocess.TimeoutExpired:
                     reason = inhibit_after_failure(
@@ -3205,7 +3405,41 @@ def apply_networks(
                         )
                         if inventory_revalidator is not None:
                             inventory_revalidator()
-                    except (InventoryWait, InventoryBlocked) as error:
+                        if len(configs) > 1:
+                            (
+                                latest_networks,
+                                latest_snapshot,
+                                latest_discovery,
+                                latest_indices,
+                            ) = read_planning_state()
+                            latest_plan = plan_network(
+                                config, latest_networks, latest_discovery,
+                                latest_snapshot,
+                            )
+                            if (
+                                latest_plan.action != "NOOP"
+                                or latest_plan.bridge != bridge
+                                or not verify_post_execution_fingerprint(
+                                    initial_fingerprint,
+                                    execution_fingerprint(
+                                        config, bridge, latest_networks,
+                                        latest_snapshot, latest_indices, configs,
+                                    ),
+                                    config,
+                                )
+                            ):
+                                raise InventoryIdentityChanged(
+                                    "final post-execution identity or membership changed"
+                                )
+                            revalidate_configuration(
+                                "Policy/configuration changed during post-execution verification"
+                            )
+                            if inventory_revalidator is not None:
+                                inventory_revalidator()
+                    except (
+                        InventoryWait, InventoryBlocked, InventoryIdentityChanged,
+                        OSError, ValueError,
+                    ) as error:
                         results[config.name] = ExecutionResult(
                             "UNVERIFIED",
                             f"post-execution Inventory/Policy/configuration revalidation "
@@ -3236,11 +3470,8 @@ def apply_networks(
                         "final Policy/configuration revalidation failed: "
                         f"{error}"
                     )
-                    affected_configs = [
-                        config for config in configs if config.name in results
-                    ]
-                    if affected_configs:
-                        config = affected_configs[-1]
+                    if selected_config is not None and selected_config.name in results:
+                        config = selected_config
                         previous = results[config.name]
                         if not persisted:
                             status = "ABORTED"
@@ -3278,6 +3509,7 @@ def apply_networks(
                         expected_current_status="IN_PROGRESS",
                     )
                 except ExecutorStateError as error:
+                    final_guard = "UNKNOWN"
                     inhibition_error = None
                     try:
                         latest_state = read_executor_state(
@@ -3342,6 +3574,7 @@ def apply_networks(
                                 "transaction guard disappeared before cleanup"
                             )
                     except ExecutorStateError as error:
+                        final_guard = "UNKNOWN"
                         affected_names = [
                             config.name
                             for config in configs
@@ -3358,10 +3591,12 @@ def apply_networks(
                                 f"READY was persisted, but transaction guard "
                                 f"cleanup failed: {error}",
                             )
+                    else:
+                        final_guard = "ABSENT"
     except (LockUnavailable, OSError, ExecutorStateError) as error:
         for config in configs:
             results[config.name] = ExecutionResult("ABORTED", str(error))
-    return results
+    return finish(results)
 
 
 def _require_audit_reason(reason, operation):
@@ -3392,13 +3627,9 @@ def load_auto_apply_inputs():
         expected_gid=ROOT_GID,
     )
     configs = load_network_config(NETWORK_CONFIG_PATH)
-    if len(configs) != 1:
+    if any(not policy.allowed_networks.get(config.host_net_uuid) for config in configs):
         raise InventoryBlocked(
-            "auto-apply is restricted to exactly one configured network"
-        )
-    if configs[0].host_net_uuid not in policy.allowed_networks:
-        raise InventoryBlocked(
-            "configured network UUID is not present in inventory policy"
+            "each configured network must have a non-empty inventory policy allowlist"
         )
     return policy, configs
 
@@ -3504,8 +3735,23 @@ def auto_apply_status():
             f"EXECUTOR STATE: {state.status}; TRANSACTION GUARD: {guard_status}; "
             "EFFECTIVE: DISABLED"
         )
+    try:
+        policy, configs = load_auto_apply_inputs()
+    except (InventoryBlocked, OSError, ValueError, RecursionError) as error:
+        if authorization is not None:
+            print(
+                "AUTO-APPLY AUTHORIZATION: PRESENT (unable to verify); "
+                f"EXECUTOR STATE: {state.status}; TRANSACTION GUARD: {guard_status}; "
+                "EFFECTIVE: DISABLED"
+            )
+        raise InventoryBlocked(f"managed targets could not be validated: {error}") from error
+    for config in sorted(configs, key=lambda item: item.host_net_uuid):
+        print(
+            f"AUTO-APPLY TARGET: {config.name} ({config.host_net_uuid}); "
+            f"{config.interface} VLAN {config.vlan_id} parent {config.parent}"
+        )
+    if authorization is None:
         return 0
-    policy, configs = load_auto_apply_inputs()
     policy_matches = (
         inventory_policy_digest(policy) == authorization.policy_fingerprint
     )
@@ -3656,6 +3902,7 @@ def run_auto_apply():
             )
             for config in configs:
                 print(format_execution(config, results[config.name]))
+            print(format_execution_summary(configs, results))
             return apply_exit_code(results)
     except (
         InventoryBlocked,
@@ -3911,6 +4158,7 @@ def main(argv=None):
             inventory_policy = load_inventory_policy(args.inventory_policy)
         except (InventoryBlocked, OSError, ValueError) as error:
             reason = f"inventory policy precondition failed: {error}"
+            code = 3
             if args.apply:
                 try:
                     disposition = inhibit_for_startup_apply_failure(str(error))
@@ -3920,14 +4168,16 @@ def main(argv=None):
                     ValueError,
                     ExecutorStateError,
                 ) as state_error:
+                    code = 1
                     disposition = (
                         "persistent inhibition could not be recorded: "
                         f"{state_error}"
                     )
                 reason += f"; {disposition}"
-            print(f"BLOCK: {reason}", file=sys.stderr)
-            return 3
+            print(f"{'BLOCK' if code == 3 else 'ABORTED'}: {reason}", file=sys.stderr)
+            return code
         if args.apply and inventory_policy.schema_version != 2:
+            code = 3
             try:
                 disposition = inhibit_for_startup_apply_failure(
                     "Inventory Apply requires a schema-version-2 allowlist policy"
@@ -3938,16 +4188,18 @@ def main(argv=None):
                 ValueError,
                 ExecutorStateError,
             ) as error:
+                code = 1
                 disposition = (
                     "persistent inhibition could not be recorded: "
                     f"{error}"
                 )
             print(
-                "BLOCK: Inventory Apply requires a schema-version-2 "
+                f"{'BLOCK' if code == 3 else 'ABORTED'}: "
+                "Inventory Apply requires a schema-version-2 "
                 f"allowlist policy; {disposition}",
                 file=sys.stderr,
             )
-            return 3
+            return code
         try:
             validate_root_controlled_file(
                 args.config,
@@ -3957,6 +4209,7 @@ def main(argv=None):
             )
         except (InventoryBlocked, OSError, ValueError) as error:
             if args.apply and args.config == NETWORK_CONFIG_PATH:
+                code = 3
                 try:
                     disposition = inhibit_for_startup_apply_failure(
                         f"networks.json precondition failed: {error}"
@@ -3967,16 +4220,18 @@ def main(argv=None):
                     ValueError,
                     ExecutorStateError,
                 ) as state_error:
+                    code = 1
                     disposition = (
                         "persistent inhibition could not be recorded: "
                         f"{state_error}"
                     )
                 print(
-                    f"BLOCK: networks.json precondition failed: {error}; "
+                    f"{'BLOCK' if code == 3 else 'ABORTED'}: "
+                    f"networks.json precondition failed: {error}; "
                     f"{disposition}",
                     file=sys.stderr,
                 )
-                return 3
+                return code
             code = 3 if args.dry_run else 4
             print(
                 f"BLOCK: configuration precondition failed: {error}",
@@ -4003,6 +4258,7 @@ def main(argv=None):
                 and args.apply
                 and args.config == NETWORK_CONFIG_PATH
             ):
+                code = 3
                 try:
                     disposition = inhibit_for_startup_apply_failure(
                         f"networks.json is invalid: {error}"
@@ -4013,16 +4269,18 @@ def main(argv=None):
                     ValueError,
                     ExecutorStateError,
                 ) as state_error:
+                    code = 1
                     disposition = (
                         "persistent inhibition could not be recorded: "
                         f"{state_error}"
                     )
                 print(
-                    f"BLOCK: networks.json is invalid: {error}; "
+                    f"{'BLOCK' if code == 3 else 'ABORTED'}: "
+                    f"networks.json is invalid: {error}; "
                     f"{disposition}",
                     file=sys.stderr,
                 )
-                return 3
+                return code
             if args.dry_run:
                 print(
                     f"BLOCK: configuration is invalid: {error}",
@@ -4039,13 +4297,6 @@ def main(argv=None):
 
         if inventory_policy is not None:
             if args.apply:
-                if len(configs) != 1:
-                    print(
-                        "BLOCK: Inventory Apply is restricted to exactly "
-                        "one configured network",
-                        file=sys.stderr,
-                    )
-                    return 3
                 configuration_revalidator = (
                     make_inventory_configuration_revalidator(
                         inventory_policy,
@@ -4070,6 +4321,7 @@ def main(argv=None):
                 )
                 for config in configs:
                     print(format_execution(config, results[config.name]))
+                print(format_execution_summary(configs, results))
                 return apply_exit_code(results)
 
             try:
@@ -4092,10 +4344,7 @@ def main(argv=None):
                 networks, snapshot, discovery = read_inventory_planning_state(
                     networks
                 )
-                results = [
-                    plan_network(config, networks, discovery, snapshot)
-                    for config in configs
-                ]
+                results = plan_networks(configs, networks, discovery, snapshot)
             for config, result in zip(configs, results):
                 print(format_plan(config, result))
             return planner_exit_code(results)
@@ -4105,13 +4354,11 @@ def main(argv=None):
             for config in configs:
                 result = results[config.name]
                 print(format_execution(config, result))
+            print(format_execution_summary(configs, results))
             return apply_exit_code(results)
 
         networks, snapshot, discovery = read_planning_state(vm_directories)
-        results = [
-            plan_network(config, networks, discovery, snapshot)
-            for config in configs
-        ]
+        results = plan_networks(configs, networks, discovery, snapshot)
         for config, result in zip(configs, results):
             print(format_plan(config, result))
         return planner_exit_code(results)
