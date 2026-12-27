@@ -18,6 +18,8 @@ UUID_A = "12345678-1234-1234-1234-123456789ABC"
 UUID_B = "87654321-4321-4321-4321-CBA987654321"
 MAC_A = "aa:bb:cc:dd:ee:01"
 MAC_B = "aa:bb:cc:dd:ee:02"
+UUID_C = "AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE"
+MAC_C = "aa:bb:cc:dd:ee:03"
 CONFIG_A = MODULE.NetworkConfig("A", UUID_A, "vlan2", "en7", 20)
 CONFIG_B = MODULE.NetworkConfig("B", UUID_B, "vlan3", "en7", 30)
 NETWORKS = {UUID_A: {MAC_A}, UUID_B: {MAC_B}}
@@ -50,6 +52,34 @@ def changed_state(state, change):
     networks, snapshot, _discovery, indices = copy.deepcopy(state)
     change(networks, snapshot, indices)
     return networks, snapshot, MODULE.resolve_discovery(networks, snapshot), indices
+
+
+def waiting_bridge_state(applied=False):
+    def attach(networks, snapshot, _indices):
+        networks[UUID_C] = {MAC_C}
+        snapshot.bridge_members["bridge101"].add("vlan3")
+
+    return changed_state(planning_state(applied=applied, wait_b=True), attach)
+
+
+def corrupt_waiting_bridge(state, defect):
+    def corrupt(_networks, snapshot, indices):
+        if defect == "unexpected member":
+            snapshot.bridge_members["bridge101"].add("vlan4")
+            snapshot.interfaces.add("vlan4")
+            indices["vlan4"] = 40
+        elif defect == "nonmember FDB port":
+            snapshot.fdb_entries["bridge101"].append(
+                MODULE.FdbEntry("aa:bb:cc:dd:ee:ff", 1, "vmenet9", 300)
+            )
+        elif defect == "competing UUID":
+            snapshot.fdb_entries["bridge101"].append(
+                MODULE.FdbEntry(MAC_C, 1, "vmenet1", 300)
+            )
+        else:
+            raise AssertionError(f"unknown defect: {defect}")
+
+    return changed_state(state, corrupt)
 
 
 class MultiNetworkExecutorTests(unittest.TestCase):
@@ -92,6 +122,272 @@ class MultiNetworkExecutorTests(unittest.TestCase):
                 **options,
             )
         return results, command
+
+    def apply_isolated(self, states, configs, command_error=None, **options):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            state_dir = root / "state"
+            MODULE.initialize_executor_state(state_dir, root, self.uid, self.gid)
+            with patch.object(
+                MODULE, "run_ifconfig_addm",
+                return_value=subprocess.CompletedProcess([], 0, "", ""),
+                side_effect=command_error,
+            ) as command:
+                results = MODULE.apply_networks(
+                    configs, [], root / "lock", state_dir, root, self.uid, self.gid,
+                    planning_state_reader=unittest.mock.Mock(side_effect=states),
+                    **options,
+                )
+            status = MODULE.read_executor_state(state_dir, root, self.uid, self.gid)
+            guard = MODULE.read_transaction_guard(state_dir, root, self.uid, self.gid)
+        return results, command.call_count, status.status, guard is not None
+
+    def test_waiting_attached_bridge_defects_block_at_all_phases_and_orders(self):
+        before = waiting_bridge_state()
+        after = waiting_bridge_state(applied=True)
+        for defect in ("unexpected member", "nonmember FDB port", "competing UUID"):
+            for phase in ("initial", "guard", "post"):
+                for configs in ([CONFIG_A, CONFIG_B], [CONFIG_B, CONFIG_A]):
+                    with self.subTest(defect=defect, phase=phase, configs=configs):
+                        if phase == "initial":
+                            states = [corrupt_waiting_bridge(before, defect)]
+                        elif phase == "guard":
+                            states = [before, before, corrupt_waiting_bridge(before, defect)]
+                        else:
+                            states = [
+                                before, before, before, before,
+                                corrupt_waiting_bridge(after, defect),
+                            ]
+                        results, calls, status, guard = self.apply_isolated(states, configs)
+                        self.assertEqual(calls, 1 if phase == "post" else 0)
+                        self.assertEqual(MODULE.apply_exit_code(results), 1 if phase == "post" else 3)
+                        self.assertEqual(status, "INHIBITED")
+                        self.assertEqual(guard, phase != "initial")
+                        self.assertEqual(results["B"].plan_action, "BLOCK")
+                        self.assertIn("SKIPPED [BLOCK]", MODULE.format_execution(CONFIG_B, results["B"]))
+                        if phase == "post":
+                            self.assertEqual(results["A"].status, "UNVERIFIED")
+                            self.assertIn("B:", results["A"].reason)
+                        else:
+                            self.assertEqual(results["A"].status, "SKIPPED")
+                            self.assertEqual(results["A"].plan_action, "ADD")
+                            self.assertIn("not executed", results["A"].reason)
+
+    def test_waiting_bridge_defect_at_last_post_discovery_is_unverified(self):
+        before, after = waiting_bridge_state(), waiting_bridge_state(applied=True)
+        changed = corrupt_waiting_bridge(after, "nonmember FDB port")
+        results, calls, status, guard = self.apply_isolated(
+            [before, before, before, before, after, changed], [CONFIG_B, CONFIG_A]
+        )
+        self.assertEqual(calls, 1)
+        self.assertEqual(MODULE.apply_exit_code(results), 1)
+        self.assertEqual(results["A"].status, "UNVERIFIED")
+        self.assertEqual(results["B"].plan_action, "BLOCK")
+        self.assertEqual(status, "INHIBITED")
+        self.assertTrue(guard)
+
+    def test_incomplete_discovery_does_not_hide_existing_bridge_block(self):
+        changed = corrupt_waiting_bridge(waiting_bridge_state(), "unexpected member")
+        changed = changed_state(
+            changed, lambda _n, snapshot, _i: snapshot.errors.append("partial FDB read")
+        )
+        results, calls, status, guard = self.apply_isolated([changed], [CONFIG_A, CONFIG_B])
+        self.assertEqual(calls, 0)
+        self.assertEqual(MODULE.apply_exit_code(results), 3)
+        self.assertEqual(results["B"].plan_action, "BLOCK")
+        self.assertEqual(status, "INHIBITED")
+        self.assertFalse(guard)
+
+    def test_inhibition_failure_keeps_guard_and_reports_abort(self):
+        before = waiting_bridge_state()
+        changed = corrupt_waiting_bridge(before, "nonmember FDB port")
+        persist = MODULE._persist_executor_state
+
+        def fail_inhibit(state, *args, **kwargs):
+            if state.status == "INHIBITED":
+                raise MODULE.ExecutorStateError("disk failure")
+            return persist(state, *args, **kwargs)
+
+        with patch.object(MODULE, "_persist_executor_state", side_effect=fail_inhibit):
+            results, calls, status, guard = self.apply_isolated(
+                [before, before, changed], [CONFIG_B, CONFIG_A]
+            )
+        self.assertEqual(calls, 0)
+        self.assertEqual(MODULE.apply_exit_code(results), 1)
+        self.assertEqual(results["A"].status, "ABORTED")
+        self.assertEqual(results["B"].plan_action, "BLOCK")
+        self.assertEqual(status, "IN_PROGRESS")
+        self.assertTrue(guard)
+
+    def test_multiple_planner_blocks_are_logged_for_actual_targets(self):
+        before = planning_state()
+        changed = changed_state(
+            before, lambda _n, snapshot, _i: snapshot.vlans.update({
+                "vlan2": MODULE.VlanInfo(99, "en7"),
+                "vlan3": MODULE.VlanInfo(98, "en7"),
+            })
+        )
+        results, calls, status, guard = self.apply_isolated(
+            [before, before, changed], [CONFIG_B, CONFIG_A]
+        )
+        self.assertEqual(calls, 0)
+        self.assertEqual(MODULE.apply_exit_code(results), 3)
+        self.assertEqual(results["A"].plan_action, "BLOCK")
+        self.assertEqual(results["B"].plan_action, "BLOCK")
+        self.assertIn("98", results["B"].reason)
+        self.assertEqual(status, "INHIBITED")
+        self.assertTrue(guard)
+
+    def test_normal_attached_wait_and_unmanaged_bridge_remain_independent(self):
+        for kind in ("plain", "unknown MAC", "unmanaged bridge"):
+            with self.subTest(kind=kind):
+                def add_benign(_networks, snapshot, indices):
+                    if kind == "unknown MAC":
+                        snapshot.fdb_entries["bridge101"].append(
+                            MODULE.FdbEntry("aa:bb:cc:dd:ee:ff", 1, "vmenet1", 300)
+                        )
+                    elif kind == "unmanaged bridge":
+                        snapshot.interfaces.update({"bridge102", "vmenet2", "vlan4"})
+                        snapshot.bridge_members["bridge102"] = {"vmenet2", "vlan4"}
+                        snapshot.fdb_entries["bridge102"] = [
+                            MODULE.FdbEntry("aa:bb:cc:dd:ee:ff", 1, "vmenet2", 300)
+                        ]
+                        snapshot.vlans["vlan4"] = MODULE.VlanInfo(40, "en7")
+                        indices.update({"bridge102": 102, "vmenet2": 52, "vlan4": 40})
+
+                before = changed_state(waiting_bridge_state(), add_benign)
+                after = changed_state(waiting_bridge_state(applied=True), add_benign)
+                results, calls, status, guard = self.apply_isolated(
+                    [before, before, before, before, after, after], [CONFIG_A, CONFIG_B]
+                )
+                self.assertEqual(calls, 1)
+                self.assertEqual(MODULE.apply_exit_code(results), 5)
+                self.assertEqual(results["B"].plan_action, "WAIT")
+                self.assertEqual(results["A"].status, "APPLIED")
+                self.assertEqual(status, "READY")
+                self.assertFalse(guard)
+
+    def test_single_target_attached_bridge_blocks_known_defect_but_not_wait(self):
+        before = waiting_bridge_state()
+        for defect in (None, "unexpected member", "nonmember FDB port", "competing UUID"):
+            with self.subTest(defect=defect):
+                state = before if defect is None else corrupt_waiting_bridge(before, defect)
+                results, calls, status, guard = self.apply_isolated([state], [CONFIG_B])
+                self.assertEqual(calls, 0)
+                self.assertEqual(MODULE.apply_exit_code(results), 2 if defect is None else 3)
+                self.assertEqual(status, "READY" if defect is None else "INHIBITED")
+                self.assertFalse(guard)
+
+    def test_single_target_detects_unlearned_bridge_defect_after_guard_or_add(self):
+        before = planning_state()
+
+        def corrupt(_networks, snapshot, _indices):
+            snapshot.bridge_members["bridge100"].add("vlan2")
+            snapshot.fdb_entries["bridge100"] = [
+                MODULE.FdbEntry("aa:bb:cc:dd:ee:ff", 1, "vmenet9", 300)
+            ]
+
+        changed = changed_state(before, corrupt)
+        for phase in ("guard", "post"):
+            with self.subTest(phase=phase):
+                states = (
+                    [before, before, changed] if phase == "guard"
+                    else [before, before, before, changed]
+                )
+                results, calls, status, guard = self.apply_isolated(states, [CONFIG_A])
+                self.assertEqual(calls, int(phase == "post"))
+                self.assertEqual(MODULE.apply_exit_code(results), 3 if phase == "guard" else 1)
+                self.assertEqual(
+                    results["A"].status, "SKIPPED" if phase == "guard" else "UNVERIFIED"
+                )
+                self.assertIn("FDB ports are not bridge members", results["A"].reason)
+                self.assertEqual(status, "INHIBITED")
+                self.assertTrue(guard)
+
+    def test_deferred_network_logs_actual_block_in_every_order_and_recheck(self):
+        before, after = planning_state(), planning_state(applied=True)
+        changed_before = changed_state(
+            before, lambda _n, snapshot, _i: snapshot.vlans.update(
+                {"vlan3": MODULE.VlanInfo(99, "en7")}
+            )
+        )
+        changed_after = changed_state(
+            after, lambda _n, snapshot, _i: snapshot.vlans.update(
+                {"vlan3": MODULE.VlanInfo(99, "en7")}
+            )
+        )
+        phases = {
+            "pre": [before, changed_before],
+            "guard": [before, before, changed_before],
+            "last pre": [before, before, before, changed_before],
+            "post": [before, before, before, before, changed_after],
+            "last post": [before, before, before, before, after, changed_after],
+        }
+        for phase, states in phases.items():
+            for configs in ([CONFIG_A, CONFIG_B], [CONFIG_B, CONFIG_A]):
+                with self.subTest(phase=phase, configs=configs):
+                    results, calls, status, guard = self.apply_isolated(states, configs)
+                    post = phase in {"post", "last post"}
+                    self.assertEqual(calls, int(post))
+                    self.assertEqual(MODULE.apply_exit_code(results), 1 if post else 3)
+                    self.assertEqual(status, "INHIBITED")
+                    self.assertEqual(guard, phase != "pre")
+                    self.assertEqual(results["B"].status, "SKIPPED")
+                    self.assertEqual(results["B"].plan_action, "BLOCK")
+                    self.assertIn("VLAN ID 99", results["B"].reason)
+                    self.assertNotEqual(results["B"].status, "DEFERRED")
+                    self.assertEqual(results["A"].status, "UNVERIFIED" if post else "SKIPPED")
+                    self.assertEqual(results["A"].plan_action, "ADD")
+
+    def test_global_block_logs_other_target_consistently_in_both_orders(self):
+        before = planning_state()
+        for configs in ([CONFIG_A, CONFIG_B], [CONFIG_B, CONFIG_A]):
+            with self.subTest(configs=configs):
+                results, calls, status, guard = self.apply_isolated(
+                    [before, before, before], configs,
+                    configuration_revalidator=unittest.mock.Mock(
+                        side_effect=MODULE.InventoryBlocked("policy changed")
+                    ),
+                )
+                self.assertEqual(calls, 0)
+                self.assertEqual(MODULE.apply_exit_code(results), 3)
+                self.assertEqual(results["A"].plan_action, "BLOCK")
+                self.assertEqual(results["B"].plan_action, "BLOCK")
+                self.assertEqual(results["B"].status, "SKIPPED")
+                self.assertEqual(status, "INHIBITED")
+                self.assertTrue(guard)
+
+    def test_command_failure_logs_other_target_consistently_in_both_orders(self):
+        before = planning_state()
+        for configs in ([CONFIG_A, CONFIG_B], [CONFIG_B, CONFIG_A]):
+            with self.subTest(configs=configs):
+                results, calls, status, guard = self.apply_isolated(
+                    [before, before, before, before], configs,
+                    command_error=subprocess.TimeoutExpired("ifconfig", 5),
+                )
+                self.assertEqual(calls, 1)
+                self.assertEqual(MODULE.apply_exit_code(results), 1)
+                self.assertEqual(results["A"].status, "UNVERIFIED")
+                self.assertEqual(results["B"].status, "ABORTED")
+                self.assertEqual(status, "INHIBITED")
+                self.assertTrue(guard)
+
+    def test_guard_cleanup_error_is_reported_on_selected_target_in_both_orders(self):
+        before, after = planning_state(), planning_state(applied=True)
+        for configs in ([CONFIG_A, CONFIG_B], [CONFIG_B, CONFIG_A]):
+            with self.subTest(configs=configs), patch.object(
+                MODULE, "_remove_transaction_guard",
+                side_effect=MODULE.ExecutorStateError("cleanup failed"),
+            ):
+                results, calls, status, guard = self.apply_isolated(
+                    [before, before, before, before, after, after], configs
+                )
+                self.assertEqual(calls, 1)
+                self.assertEqual(MODULE.apply_exit_code(results), 1)
+                self.assertIn("cleanup failed", results["A"].state_error)
+                self.assertIsNone(results["B"].state_error)
+                self.assertEqual(status, "READY")
+                self.assertTrue(guard)
 
     def test_selects_lowest_uuid_and_defers_other_add(self):
         before, after = planning_state(), planning_state(applied=True, ttl=299)
@@ -243,7 +539,8 @@ class MultiNetworkExecutorTests(unittest.TestCase):
         self.assertEqual(MODULE.apply_exit_code(results), 3)
         self.assertEqual(self.state(), "INHIBITED")
         self.assertIsNotNone(self.guard())
-        self.assertEqual(results["A"].plan_action, "BLOCK")
+        self.assertEqual(results["A"].plan_action, "ADD")
+        self.assertEqual(results["B"].plan_action, "BLOCK")
 
     def test_other_target_block_during_inventory_revalidation_prevents_add(self):
         before = planning_state()

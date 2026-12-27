@@ -120,6 +120,50 @@ class PlannerTests(unittest.TestCase):
         self.assertEqual(result.action, "WAIT")
         self.assertIn("preserving existing membership", result.reason)
 
+    def test_unlearned_attached_bridge_checks_known_defects_before_wait(self):
+        for defect in ("member", "FDB", "owner"):
+            with self.subTest(defect=defect):
+                networks, snapshot, _discovery = make_state(
+                    networks={UUID_A: {MAC_A}, UUID_B: {MAC_B}},
+                    fdb={"bridge100": [], "bridge101": []},
+                    members={
+                        "bridge100": {"vlan2", "vmenet0"},
+                        "bridge101": {"vmenet1"},
+                    },
+                )
+                if defect == "member":
+                    snapshot.bridge_members["bridge100"].add("vlan4")
+                elif defect == "FDB":
+                    snapshot.fdb_entries["bridge100"].append(
+                        fdb_entry(mac="aa:bb:cc:dd:ee:ff", port="vmenet9")
+                    )
+                else:
+                    snapshot.fdb_entries["bridge100"].append(
+                        fdb_entry(mac=MAC_B, port="vmenet0")
+                    )
+                discovery = MODULE.resolve_discovery(networks, snapshot)
+                result = MODULE.plan_network(make_config(), networks, discovery, snapshot)
+                self.assertEqual(result.action, "BLOCK")
+                self.assertEqual(result.bridge, "bridge100")
+
+    def test_both_matched_and_already_attached_bridges_are_checked(self):
+        for bad_bridge in ("bridge100", "bridge101"):
+            with self.subTest(bad_bridge=bad_bridge):
+                networks, snapshot, _discovery = make_state(
+                    members={
+                        "bridge100": {"vmenet0"},
+                        "bridge101": {"vmenet1", "vlan2"},
+                    }
+                )
+                snapshot.fdb_entries[bad_bridge].append(
+                    fdb_entry(mac="aa:bb:cc:dd:ee:ff", port="vmenet9")
+                )
+                discovery = MODULE.resolve_discovery(networks, snapshot)
+                result = MODULE.plan_network(make_config(), networks, discovery, snapshot)
+                self.assertEqual(result.action, "BLOCK")
+                self.assertEqual(result.bridge, bad_bridge)
+                self.assertIn("FDB ports are not bridge members", result.reason)
+
     def test_missing_physical_vlan_waits(self):
         networks, snapshot, discovery = make_state(
             interfaces={"en7", "bridge100"},

@@ -197,6 +197,18 @@ class InventoryBlocked(Exception):
     pass
 
 
+class PlannerBlocked(InventoryBlocked):
+    def __init__(self, plans):
+        self.plans = plans
+        super().__init__(
+            "; ".join(
+                f"{name}: {plan.reason}"
+                + (f" ({plan.bridge})" if plan.bridge else "")
+                for name, plan in plans.items()
+            )
+        )
+
+
 class InventoryIdentityChanged(Exception):
     pass
 
@@ -586,6 +598,58 @@ def load_network_config(config_path):
     return configs
 
 
+def bridge_safety_block(config, bridge, discovery, snapshot):
+    bridge_owners = reverse_bridge_matches(discovery.matches).get(bridge, set())
+    if len(bridge_owners) > 1:
+        return PlanResult(
+            "BLOCK",
+            f"{bridge} matches multiple HostNetUuid values: "
+            + ", ".join(sorted(bridge_owners)),
+            bridge=bridge,
+        )
+
+    invalid_bridge_ports = discovery.invalid_bridge_ports.get(bridge, [])
+    if invalid_bridge_ports:
+        return PlanResult(
+            "BLOCK",
+            f"{bridge} FDB ports are not bridge members: "
+            + ", ".join(sorted(set(invalid_bridge_ports))),
+            bridge=bridge,
+        )
+
+    members = snapshot.bridge_members.get(bridge)
+    if members is None:
+        return PlanResult(
+            "BLOCK",
+            f"{bridge} is not present in the interface snapshot",
+            bridge=bridge,
+        )
+
+    port_owners = discovery.vmenet_owners.get(bridge, {})
+    all_port_owners = set().union(*port_owners.values()) if port_owners else set()
+    competing_owners = all_port_owners - {config.host_net_uuid}
+    if competing_owners:
+        return PlanResult(
+            "BLOCK",
+            f"{bridge} has vmenet ports associated with competing HostNetUuid values: "
+            + ", ".join(sorted(competing_owners)),
+            bridge=bridge,
+        )
+
+    unexpected_members = {
+        member
+        for member in members
+        if not VMNET_PATTERN.fullmatch(member) and member != config.interface
+    }
+    if unexpected_members:
+        return PlanResult(
+            "BLOCK",
+            "unexpected bridge members: " + ", ".join(sorted(unexpected_members)),
+            bridge=bridge,
+        )
+    return None
+
+
 def plan_network(config, networks, discovery, snapshot):
     vlan_info = snapshot.vlans.get(config.interface)
     if vlan_info is not None and vlan_info.vlan_id != config.vlan_id:
@@ -651,6 +715,10 @@ def plan_network(config, networks, discovery, snapshot):
             f"{config.host_net_uuid} matches multiple bridges: "
             + ", ".join(candidates),
         )
+    for bridge in dict.fromkeys(candidates + connected_bridges):
+        block = bridge_safety_block(config, bridge, discovery, snapshot)
+        if block is not None:
+            return block
     if not candidates:
         waiting = prerequisite_wait()
         if waiting is not None:
@@ -668,55 +736,6 @@ def plan_network(config, networks, discovery, snapshot):
         )
 
     bridge = candidates[0]
-    bridge_owners = reverse_bridge_matches(discovery.matches).get(bridge, set())
-    if len(bridge_owners) > 1:
-        return PlanResult(
-            "BLOCK",
-            f"{bridge} matches multiple HostNetUuid values: "
-            + ", ".join(sorted(bridge_owners)),
-            bridge=bridge,
-        )
-
-    invalid_bridge_ports = discovery.invalid_bridge_ports.get(bridge, [])
-    if invalid_bridge_ports:
-        return PlanResult(
-            "BLOCK",
-            f"{bridge} FDB ports are not bridge members: "
-            + ", ".join(sorted(set(invalid_bridge_ports))),
-            bridge=bridge,
-        )
-
-    members = snapshot.bridge_members.get(bridge)
-    if members is None:
-        return PlanResult(
-            "BLOCK",
-            f"{bridge} is not present in the interface snapshot",
-            bridge=bridge,
-        )
-
-    port_owners = discovery.vmenet_owners.get(bridge, {})
-    all_port_owners = set().union(*port_owners.values()) if port_owners else set()
-    competing_owners = all_port_owners - {config.host_net_uuid}
-    if competing_owners:
-        return PlanResult(
-            "BLOCK",
-            f"{bridge} has vmenet ports associated with competing HostNetUuid values: "
-            + ", ".join(sorted(competing_owners)),
-            bridge=bridge,
-        )
-
-    unexpected_members = {
-        member
-        for member in members
-        if not VMNET_PATTERN.fullmatch(member) and member != config.interface
-    }
-    if unexpected_members:
-        return PlanResult(
-            "BLOCK",
-            "unexpected bridge members: " + ", ".join(sorted(unexpected_members)),
-            bridge=bridge,
-        )
-
     if connected_bridges:
         current_bridge = connected_bridges[0]
         if current_bridge != bridge:
@@ -2664,16 +2683,20 @@ def inhibit_for_startup_apply_failure(reason):
     return "persistent inhibition recorded"
 
 
-def mark_following_networks_aborted(configs, start_index, results):
-    for config in configs[start_index:]:
+def mark_other_networks_aborted(configs, selected_index, results):
+    for index, config in enumerate(configs):
+        if index == selected_index:
+            continue
         results[config.name] = ExecutionResult(
             "ABORTED",
             "stopped after a previous network could not be safely completed",
         )
 
 
-def mark_following_networks_blocked(configs, start_index, results):
-    for config in configs[start_index:]:
+def mark_other_networks_blocked(configs, selected_index, results):
+    for index, config in enumerate(configs):
+        if index == selected_index:
+            continue
         results[config.name] = ExecutionResult(
             "SKIPPED", "a previous network returned BLOCK", plan_action="BLOCK"
         )
@@ -2715,13 +2738,13 @@ def apply_networks(
         if selected_config is not None and len(configs) > 1:
             networks, snapshot, discovery, _indices = planning
             plans = plan_networks(configs, networks, discovery, snapshot)
-            blocks = [
-                f"{config.name}: {plan.reason}"
+            blocks = {
+                config.name: plan
                 for config, plan in zip(configs, plans)
                 if plan.action == "BLOCK"
-            ]
+            }
             if blocks:
-                raise InventoryBlocked("; ".join(blocks))
+                raise PlannerBlocked(dict(sorted(blocks.items())))
             if other_networks_fingerprint(
                 configs, selected_config, networks, snapshot, discovery
             ) != initial_other_fingerprint:
@@ -2797,6 +2820,36 @@ def apply_networks(
         except ExecutorStateError as error:
             return f"{reason}; could not persist INHIBITED state: {error}", False
         return reason, True
+
+    def record_planner_block(error, selected, post_change=False):
+        for item, initial_plan in zip(configs, initial_plans):
+            block = error.plans.get(item.name)
+            if item == selected:
+                previous = results[item.name]
+                if not post_change and block is None:
+                    results[item.name] = replace(
+                        previous,
+                        reason="not executed because another network returned BLOCK; "
+                        + previous.reason,
+                        plan_action=initial_plan.action,
+                    )
+                elif not post_change and block is not None:
+                    results[item.name] = replace(
+                        previous, bridge=block.bridge or previous.bridge,
+                        plan_action="BLOCK",
+                    )
+                continue
+            if block is not None:
+                results[item.name] = ExecutionResult(
+                    "SKIPPED", block.reason, block.bridge, "BLOCK"
+                )
+            else:
+                results[item.name] = ExecutionResult(
+                    "SKIPPED",
+                    "not executed because another configured network returned BLOCK",
+                    initial_plan.bridge,
+                    initial_plan.action,
+                )
 
     try:
         lock_context = (
@@ -2995,8 +3048,8 @@ def apply_networks(
                             current_plan.bridge,
                             "BLOCK",
                         )
-                        mark_following_networks_blocked(
-                            configs, config_index + 1, results
+                        mark_other_networks_blocked(
+                            configs, config_index, results
                         )
                         break
                     if current_plan.action != "ADD" or current_plan.bridge != bridge:
@@ -3053,9 +3106,12 @@ def apply_networks(
                         bridge,
                         "BLOCK",
                     )
-                    mark_following_networks_blocked(
-                        configs, config_index + 1, results
-                    )
+                    if isinstance(error, PlannerBlocked):
+                        record_planner_block(error, config)
+                    else:
+                        mark_other_networks_blocked(
+                            configs, config_index, results
+                        )
                     break
                 except (OSError, ValueError) as error:
                     results[config.name] = ExecutionResult(
@@ -3084,8 +3140,8 @@ def apply_networks(
                             bridge,
                             "ADD",
                         )
-                        mark_following_networks_aborted(
-                            configs, config_index + 1, results
+                        mark_other_networks_aborted(
+                            configs, config_index, results
                         )
                         break
                     guard_active = True
@@ -3106,8 +3162,8 @@ def apply_networks(
                             bridge,
                             "ADD",
                         )
-                        mark_following_networks_aborted(
-                            configs, config_index + 1, results
+                        mark_other_networks_aborted(
+                            configs, config_index, results
                         )
                         break
                     state_in_progress = True
@@ -3137,8 +3193,8 @@ def apply_networks(
                             final_plan.bridge,
                             "BLOCK",
                         )
-                        mark_following_networks_blocked(
-                            configs, config_index + 1, results
+                        mark_other_networks_blocked(
+                            configs, config_index, results
                         )
                         break
                     if final_plan.action != "ADD" or final_plan.bridge != bridge:
@@ -3197,9 +3253,12 @@ def apply_networks(
                         bridge,
                         "BLOCK",
                     )
-                    mark_following_networks_blocked(
-                        configs, config_index + 1, results
-                    )
+                    if isinstance(error, PlannerBlocked):
+                        record_planner_block(error, config)
+                    else:
+                        mark_other_networks_blocked(
+                            configs, config_index, results
+                        )
                     break
                 except (OSError, ValueError) as error:
                     results[config.name] = ExecutionResult(
@@ -3270,9 +3329,12 @@ def apply_networks(
                         bridge,
                         "BLOCK",
                     )
-                    mark_following_networks_blocked(
-                        configs, config_index + 1, results
-                    )
+                    if isinstance(error, PlannerBlocked):
+                        record_planner_block(error, config)
+                    else:
+                        mark_other_networks_blocked(
+                            configs, config_index, results
+                        )
                     break
 
                 try:
@@ -3286,8 +3348,8 @@ def apply_networks(
                     results[config.name] = ExecutionResult(
                         "UNVERIFIED", reason, bridge, "ADD"
                     )
-                    mark_following_networks_aborted(
-                        configs, config_index + 1, results
+                    mark_other_networks_aborted(
+                        configs, config_index, results
                     )
                     break
                 except OSError as error:
@@ -3298,8 +3360,8 @@ def apply_networks(
                     results[config.name] = ExecutionResult(
                         "FAILED", reason, bridge, "ADD"
                     )
-                    mark_following_networks_aborted(
-                        configs, config_index + 1, results
+                    mark_other_networks_aborted(
+                        configs, config_index, results
                     )
                     break
 
@@ -3313,8 +3375,8 @@ def apply_networks(
                     results[config.name] = ExecutionResult(
                         "FAILED", reason, bridge, "ADD"
                     )
-                    mark_following_networks_aborted(
-                        configs, config_index + 1, results
+                    mark_other_networks_aborted(
+                        configs, config_index, results
                     )
                     break
 
@@ -3340,9 +3402,12 @@ def apply_networks(
                     results[config.name] = ExecutionResult(
                         "UNVERIFIED", reason, bridge, "ADD"
                     )
-                    mark_following_networks_aborted(
-                        configs, config_index + 1, results
-                    )
+                    if isinstance(error, PlannerBlocked):
+                        record_planner_block(error, config, post_change=True)
+                    else:
+                        mark_other_networks_aborted(
+                            configs, config_index, results
+                        )
                     break
                 verified_plan = plan_network(
                     config,
@@ -3398,6 +3463,7 @@ def apply_networks(
                         bridge,
                         "ADD",
                     )
+                post_planner_block = None
                 if results[config.name].status == "APPLIED":
                     try:
                         revalidate_configuration(
@@ -3440,6 +3506,8 @@ def apply_networks(
                         InventoryWait, InventoryBlocked, InventoryIdentityChanged,
                         OSError, ValueError,
                     ) as error:
+                        if isinstance(error, PlannerBlocked):
+                            post_planner_block = error
                         results[config.name] = ExecutionResult(
                             "UNVERIFIED",
                             f"post-execution Inventory/Policy/configuration revalidation "
@@ -3455,9 +3523,14 @@ def apply_networks(
                         "ADD",
                     )
                     state_in_progress = False
-                    mark_following_networks_aborted(
-                        configs, config_index + 1, results
-                    )
+                    if post_planner_block is not None:
+                        record_planner_block(
+                            post_planner_block, config, post_change=True
+                        )
+                    else:
+                        mark_other_networks_aborted(
+                            configs, config_index, results
+                        )
                     break
 
             if state_in_progress and configuration_revalidator is not None:
@@ -3490,6 +3563,14 @@ def apply_networks(
                             previous.bridge,
                             "BLOCK",
                         )
+                        if status in {"ABORTED", "UNVERIFIED"}:
+                            mark_other_networks_aborted(
+                                configs, configs.index(config), results
+                            )
+                        else:
+                            mark_other_networks_blocked(
+                                configs, configs.index(config), results
+                            )
                     state_in_progress = False
 
             if state_in_progress:
@@ -3537,7 +3618,11 @@ def apply_networks(
                         config.name for config in configs if config.name in results
                     ]
                     if affected_names:
-                        config_name = affected_names[-1]
+                        config_name = (
+                            selected_config.name
+                            if selected_config is not None
+                            else affected_names[-1]
+                        )
                         previous = results[config_name]
                         if previous.status == "APPLIED":
                             status = "UNVERIFIED"
@@ -3581,7 +3666,11 @@ def apply_networks(
                             if config.name in results
                         ]
                         if affected_names:
-                            config_name = affected_names[-1]
+                            config_name = (
+                                selected_config.name
+                                if selected_config is not None
+                                else affected_names[-1]
+                            )
                             previous = results[config_name]
                             results[config_name] = ExecutionResult(
                                 previous.status,
