@@ -51,13 +51,14 @@ BRIDGE_PATTERN = re.compile(r"bridge\d+")
 VLAN_INTERFACE_PATTERN = re.compile(r"vlan\d+")
 VMNET_PATTERN = re.compile(r"vmenet\d+")
 MAC_PATTERN = re.compile(r"(?:[0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}")
+FDB_MAC_PATTERN = re.compile(r"(?:[0-9a-fA-F]{1,2}:){5}[0-9a-fA-F]{1,2}")
 CANONICAL_UUID_PATTERN = re.compile(
     r"[0-9A-F]{8}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{12}"
 )
 INTERFACE_NAME_PATTERN = re.compile(r"[A-Za-z0-9_.-]+")
 INTERFACE_HEADER_PATTERN = re.compile(r"^([^:\s]+): flags=")
 FDB_ENTRY_PATTERN = re.compile(
-    r"^\s*(?P<mac>(?:[0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2})"
+    rf"^\s*(?P<mac>{FDB_MAC_PATTERN.pattern})"
     r"\s+Vlan(?P<vlan>\d+)\s+(?P<port>\S+)\s+"
     r"(?P<expires>\d+|static)(?P<flags>\s+flags=.*)?\s*$",
     re.IGNORECASE,
@@ -327,7 +328,9 @@ def parse_fdb_entries(output):
         expiry_seconds = 0 if expires.lower() == "static" else int(expires)
         entries.append(
             FdbEntry(
-                mac=match.group("mac").lower(),
+                mac=":".join(
+                    part.zfill(2) for part in match.group("mac").lower().split(":")
+                ),
                 vlan=int(match.group("vlan")),
                 port=match.group("port"),
                 expires=expiry_seconds,
@@ -420,7 +423,9 @@ def get_interface_snapshot():
         entries = parse_fdb_entries(output)
         snapshot.fdb_entries[bridge] = entries
         for line in output.splitlines():
-            if MAC_PATTERN.match(line.strip()) and not FDB_ENTRY_PATTERN.fullmatch(line):
+            if FDB_MAC_PATTERN.match(
+                line.strip()
+            ) and not FDB_ENTRY_PATTERN.fullmatch(line):
                 snapshot.errors.append(
                     f"{bridge}: could not parse FDB entry: {line.strip()}"
                 )

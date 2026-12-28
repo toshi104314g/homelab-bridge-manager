@@ -45,6 +45,30 @@ class InterfaceSnapshotTests(unittest.TestCase):
         self.assertFalse(MODULE.is_live_fdb_entry(entries[2]))
         self.assertFalse(MODULE.is_live_fdb_entry(entries[3]))
 
+    def test_short_fdb_mac_octets_match_canonical_inventory_and_plan_add(self):
+        interface_output = SAMPLE_IFCONFIG.replace(
+            "\tmember: vlan2 flags=3<LEARNING,DISCOVER>\n", ""
+        )
+        with patch.object(
+            MODULE,
+            "ifconfig",
+            side_effect=[interface_output, "2:0:Ab:c:0:2 Vlan1 vmenet0 644 flags=0<>"],
+        ):
+            snapshot = MODULE.get_interface_snapshot()
+
+        uuid = "12345678-1234-1234-1234-123456789ABC"
+        networks = {uuid: {"02:00:ab:0c:00:02"}}
+        config = MODULE.NetworkConfig("Lab", uuid, "vlan2", "en7", 20)
+        discovery = MODULE.resolve_discovery(networks, snapshot)
+        result = MODULE.plan_network(config, networks, discovery, snapshot)
+
+        self.assertEqual(snapshot.errors, [])
+        self.assertEqual(
+            snapshot.fdb_entries["bridge100"],
+            [MODULE.FdbEntry("02:00:ab:0c:00:02", 1, "vmenet0", 644)],
+        )
+        self.assertEqual((result.action, result.bridge), ("ADD", "bridge100"))
+
     def test_parses_bridge_members_and_vlan_parent(self):
         snapshot = MODULE.parse_interface_snapshot(SAMPLE_IFCONFIG)
 
@@ -98,6 +122,19 @@ class InterfaceSnapshotTests(unittest.TestCase):
             side_effect=[
                 "bridge100: flags=8a63<UP,BROADCAST,RUNNING> mtu 1500\n",
                 "aa:bb:cc:dd:ee:01 Vlan1 vmenet0 unknown flags=0<>",
+            ],
+        ):
+            snapshot = MODULE.get_interface_snapshot()
+
+        self.assertIn("bridge100: could not parse FDB entry", snapshot.errors[0])
+
+    def test_malformed_short_mac_fdb_entry_marks_snapshot_incomplete(self):
+        with patch.object(
+            MODULE,
+            "ifconfig",
+            side_effect=[
+                "bridge100: flags=8a63<UP,BROADCAST,RUNNING> mtu 1500\n",
+                "2:0:ab:c:0:2 Vlan1 vmenet0 unknown flags=0<>",
             ],
         ):
             snapshot = MODULE.get_interface_snapshot()

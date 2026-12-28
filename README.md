@@ -60,6 +60,8 @@ Every `vmenetN` member on the candidate bridge must be associated with a configu
 
 An FDB entry is eligible to identify a VM only when it is dynamic, not marked `static`, and has a positive remaining expiry. Numeric expiry `0` and static entries are not proof of a live VM and result in `WAIT` when no other valid entry identifies the port. Expiry seconds are not compared as part of the pre-apply fingerprint because they naturally count down; the MAC, learned port, and FDB VLAN must remain the same.
 
+FDB MAC octets with omitted leading zeroes are normalized to two hexadecimal digits before matching; VM inventory and policy MACs still require the canonical two-digit form.
+
 Bridge members, VLAN IDs, and parent interfaces are read from one `/sbin/ifconfig -a` invocation with a timeout. macOS does not include learned FDB entries in that output, so the manager then reads each bridge's FDB with `/sbin/ifconfig bridgeN addr`; any failed read makes the plan `WAIT`. These calls are not an atomic kernel snapshot; `--apply` therefore rediscovers and revalidates immediately before changing membership, but cannot eliminate every operating-system race.
 
 ## Applying a planned VLAN attachment
