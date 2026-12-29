@@ -200,20 +200,80 @@ class InterfaceSnapshotTests(unittest.TestCase):
         self.assertIn("duplicate FDB MAC 02:00:ab:0c:00:02", snapshot.errors[0])
         self.assertEqual(result.action, "WAIT")
 
-    def test_duplicate_mac_across_bridges_marks_snapshot_incomplete(self):
+    def plan_two_bridges(self, extra_fdb100="", extra_fdb101=""):
+        interface_output = "".join(
+            f"bridge{100 + index}: flags=8a63<UP,BROADCAST,RUNNING> mtu 1500\n"
+            f"\tmember: vmenet{index} flags=3<LEARNING,DISCOVER>\n"
+            f"\tmember: vlan{index} flags=3<LEARNING,DISCOVER>\n"
+            f"vlan{index}: flags=8843<UP,BROADCAST,RUNNING> mtu 1500\n"
+            f"\tvlan: {20 + index} parent interface: en7\n"
+            for index in range(2)
+        ) + "en7: flags=8843<UP,BROADCAST,RUNNING> mtu 1500\n"
+        uuids = [
+            "12345678-1234-1234-1234-123456789AB0",
+            "12345678-1234-1234-1234-123456789AB1",
+        ]
+        networks = {uuid: {f"02:00:00:00:00:0{i}"} for i, uuid in enumerate(uuids)}
+        configs = [
+            MODULE.NetworkConfig(f"net{i}", uuid, f"vlan{i}", "en7", 20 + i)
+            for i, uuid in enumerate(uuids)
+        ]
         with patch.object(
             MODULE,
             "ifconfig",
             side_effect=[
-                "bridge100: flags=8a63<UP,BROADCAST,RUNNING> mtu 1500\n"
-                "bridge101: flags=8a63<UP,BROADCAST,RUNNING> mtu 1500\n",
-                "2:0:ab:c:0:2 Vlan1 vmenet0 644 flags=0<>",
-                "02:00:ab:0c:00:02 Vlan20 vmenet1 static flags=0<STATIC>",
+                interface_output,
+                f"2:0:0:0:0:0 Vlan1 vmenet0 644 flags=0<>\n{extra_fdb100}",
+                f"2:0:0:0:0:1 Vlan1 vmenet1 644 flags=0<>\n{extra_fdb101}",
             ],
         ):
             snapshot = MODULE.get_interface_snapshot()
+        discovery = MODULE.resolve_discovery(networks, snapshot)
+        actions = [
+            MODULE.plan_network(config, networks, discovery, snapshot).action
+            for config in configs
+        ]
+        return actions, discovery.errors
 
-        self.assertIn("bridge100/vmenet0 and bridge101/vmenet1", snapshot.errors[0])
+    def test_external_mac_in_separate_bridges_and_vlans_is_not_a_duplicate(self):
+        actions, errors = self.plan_two_bridges(
+            "0:a0:de:0:0:1 Vlan1 vlan0 1141 flags=0<>\n"
+            "0:a0:de:0:0:1 Vlan2 vmenet0 1141 flags=0<>",
+            "0:a0:de:0:0:1 Vlan1 vlan1 1120 flags=0<>",
+        )
+
+        self.assertEqual(errors, [])
+        self.assertEqual(actions, ["NOOP", "NOOP"])
+
+    def test_vm_mac_in_multiple_locations_prevents_add_or_noop(self):
+        cases = {
+            "other bridge uplink": (
+                "",
+                "2:0:0:0:0:0 Vlan1 vlan1 1120 flags=0<>",
+                ["WAIT", "WAIT"],
+            ),
+            "other bridge static": (
+                "",
+                "2:0:0:0:0:0 Vlan2 vmenet1 static flags=0<STATIC>",
+                ["WAIT", "WAIT"],
+            ),
+            "other VLAN on same bridge": (
+                "2:0:0:0:0:0 Vlan2 vlan0 1120 flags=0<>",
+                "",
+                ["WAIT", "WAIT"],
+            ),
+            "live on another vmenet": (
+                "",
+                "2:0:0:0:0:0 Vlan1 vmenet1 1120 flags=0<>",
+                ["BLOCK", "BLOCK"],
+            ),
+        }
+        for name, (fdb100, fdb101, expected) in cases.items():
+            with self.subTest(name):
+                actions, errors = self.plan_two_bridges(fdb100, fdb101)
+
+                self.assertIn("duplicate VM FDB MAC 02:00:00:00:00:00", errors[0])
+                self.assertEqual(actions, expected)
 
     def test_repeated_fdb_mac_on_same_port_is_not_a_duplicate(self):
         with patch.object(

@@ -413,7 +413,6 @@ def parse_interface_snapshot(output):
 
 def get_interface_snapshot():
     snapshot = parse_interface_snapshot(ifconfig("-a"))
-    mac_ports = {}
     for bridge in sorted(snapshot.bridge_members):
         try:
             output = ifconfig(bridge, "addr")
@@ -428,12 +427,14 @@ def get_interface_snapshot():
                 snapshot.errors.append(
                     f"{bridge}: could not parse FDB entry: {line.strip()}"
                 )
+        # Separate VLANs may legitimately learn the same external MAC.
+        mac_ports = {}
         for entry in entries:
-            previous = mac_ports.setdefault(entry.mac, (bridge, entry.port))
-            if previous[1] != entry.port:
+            previous = mac_ports.setdefault((entry.vlan, entry.mac), entry.port)
+            if previous != entry.port:
                 snapshot.errors.append(
                     f"duplicate FDB MAC {entry.mac} on different ports: "
-                    f"{previous[0]}/{previous[1]} and {bridge}/{entry.port}"
+                    f"{bridge}/{previous} and {bridge}/{entry.port}"
                 )
     return snapshot
 
@@ -465,6 +466,21 @@ def discover_bridges(networks, bridges):
             if macs & fdb
         )
     return matches
+
+
+def find_guest_mac_conflicts(networks, snapshot):
+    guest_macs = set().union(*networks.values()) if networks else set()
+    locations = {}
+    for bridge, entries in snapshot.fdb_entries.items():
+        for entry in entries:
+            if entry.mac in guest_macs:
+                locations.setdefault(entry.mac, set()).add((bridge, entry.port))
+    return [
+        f"duplicate VM FDB MAC {mac} on multiple bridges or ports: "
+        + ", ".join(f"{bridge}/{port}" for bridge, port in sorted(found))
+        for mac, found in sorted(locations.items())
+        if len(found) > 1
+    ]
 
 
 def resolve_discovery(networks, snapshot):
@@ -512,7 +528,7 @@ def resolve_discovery(networks, snapshot):
             host_net_uuid: sorted(bridges)
             for host_net_uuid, bridges in matches.items()
         },
-        errors=list(snapshot.errors),
+        errors=snapshot.errors + find_guest_mac_conflicts(networks, snapshot),
         invalid_fdb_ports=invalid_fdb_ports,
         invalid_bridge_ports=invalid_bridge_ports,
         vmenet_owners=vmenet_owners,

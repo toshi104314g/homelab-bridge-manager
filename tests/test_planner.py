@@ -60,13 +60,14 @@ class PlannerTests(unittest.TestCase):
     def test_plans_add_for_unique_uuid_and_unassigned_vlan(self):
         networks, snapshot, discovery = make_state(
             fdb={
-                "bridge100": [fdb_entry(), fdb_entry(port="vmenet2")],
+                "bridge100": [fdb_entry(), fdb_entry(MAC_B, "vmenet2")],
                 "bridge101": [],
             },
             members={
                 "bridge100": {"vmenet0", "vmenet2"},
                 "bridge101": {"vmenet1"},
-            }
+            },
+            networks={UUID_A: {MAC_A, MAC_B}},
         )
 
         result = MODULE.plan_network(make_config(), networks, discovery, snapshot)
