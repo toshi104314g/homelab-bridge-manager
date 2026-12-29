@@ -413,6 +413,7 @@ def parse_interface_snapshot(output):
 
 def get_interface_snapshot():
     snapshot = parse_interface_snapshot(ifconfig("-a"))
+    mac_ports = {}
     for bridge in sorted(snapshot.bridge_members):
         try:
             output = ifconfig(bridge, "addr")
@@ -423,11 +424,16 @@ def get_interface_snapshot():
         entries = parse_fdb_entries(output)
         snapshot.fdb_entries[bridge] = entries
         for line in output.splitlines():
-            if FDB_MAC_PATTERN.match(
-                line.strip()
-            ) and not FDB_ENTRY_PATTERN.fullmatch(line):
+            if line.strip() and not FDB_ENTRY_PATTERN.fullmatch(line):
                 snapshot.errors.append(
                     f"{bridge}: could not parse FDB entry: {line.strip()}"
+                )
+        for entry in entries:
+            previous = mac_ports.setdefault(entry.mac, (bridge, entry.port))
+            if previous[1] != entry.port:
+                snapshot.errors.append(
+                    f"duplicate FDB MAC {entry.mac} on different ports: "
+                    f"{previous[0]}/{previous[1]} and {bridge}/{entry.port}"
                 )
     return snapshot
 

@@ -141,6 +141,94 @@ class InterfaceSnapshotTests(unittest.TestCase):
 
         self.assertIn("bridge100: could not parse FDB entry", snapshot.errors[0])
 
+    def test_invalid_fdb_lines_prevent_add_even_with_valid_match(self):
+        interface_output = SAMPLE_IFCONFIG.replace(
+            "\tmember: vlan2 flags=3<LEARNING,DISCOVER>\n", ""
+        )
+        uuid = "12345678-1234-1234-1234-123456789ABC"
+        networks = {uuid: {"02:00:ab:0c:00:02"}}
+        config = MODULE.NetworkConfig("Lab", uuid, "vlan2", "en7", 20)
+        invalid_macs = (
+            "002:00:ab:0c:00:02",
+            "02:00:ag:0c:00:02",
+            "02:00:ab:0c:00",
+            "02:00:ab:0c:00:02:ff",
+            "02::ab:0c:00:02",
+            "-2:00:ab:0c:00:02",
+            "invalid",
+        )
+        for invalid_mac in invalid_macs:
+            with self.subTest(mac=invalid_mac), patch.object(
+                MODULE,
+                "ifconfig",
+                side_effect=[
+                    interface_output,
+                    "2:0:ab:c:0:2 Vlan1 vmenet0 644 flags=0<>\n"
+                    f"{invalid_mac} Vlan1 vmenet0 644 flags=0<>",
+                ],
+            ):
+                snapshot = MODULE.get_interface_snapshot()
+                discovery = MODULE.resolve_discovery(networks, snapshot)
+                result = MODULE.plan_network(config, networks, discovery, snapshot)
+                self.assertIn("could not parse FDB entry", snapshot.errors[0])
+                self.assertEqual(result.action, "WAIT")
+
+    def test_normalized_duplicate_mac_on_different_ports_prevents_add(self):
+        interface_output = SAMPLE_IFCONFIG.replace(
+            "\tmember: vlan2 flags=3<LEARNING,DISCOVER>\n", ""
+        ).replace(
+            "\tmember: vmenet0 flags=3<LEARNING,DISCOVER>\n",
+            "\tmember: vmenet0 flags=3<LEARNING,DISCOVER>\n"
+            "\tmember: vmenet1 flags=3<LEARNING,DISCOVER>\n",
+        )
+        with patch.object(
+            MODULE,
+            "ifconfig",
+            side_effect=[
+                interface_output,
+                "2:0:Ab:c:0:2 Vlan1 vmenet0 644 flags=0<>\n"
+                "02:00:ab:0c:00:02 Vlan1 vmenet1 644 flags=0<>",
+            ],
+        ):
+            snapshot = MODULE.get_interface_snapshot()
+
+        uuid = "12345678-1234-1234-1234-123456789ABC"
+        networks = {uuid: {"02:00:ab:0c:00:02"}}
+        config = MODULE.NetworkConfig("Lab", uuid, "vlan2", "en7", 20)
+        discovery = MODULE.resolve_discovery(networks, snapshot)
+        result = MODULE.plan_network(config, networks, discovery, snapshot)
+        self.assertIn("duplicate FDB MAC 02:00:ab:0c:00:02", snapshot.errors[0])
+        self.assertEqual(result.action, "WAIT")
+
+    def test_duplicate_mac_across_bridges_marks_snapshot_incomplete(self):
+        with patch.object(
+            MODULE,
+            "ifconfig",
+            side_effect=[
+                "bridge100: flags=8a63<UP,BROADCAST,RUNNING> mtu 1500\n"
+                "bridge101: flags=8a63<UP,BROADCAST,RUNNING> mtu 1500\n",
+                "2:0:ab:c:0:2 Vlan1 vmenet0 644 flags=0<>",
+                "02:00:ab:0c:00:02 Vlan20 vmenet1 static flags=0<STATIC>",
+            ],
+        ):
+            snapshot = MODULE.get_interface_snapshot()
+
+        self.assertIn("bridge100/vmenet0 and bridge101/vmenet1", snapshot.errors[0])
+
+    def test_repeated_fdb_mac_on_same_port_is_not_a_duplicate(self):
+        with patch.object(
+            MODULE,
+            "ifconfig",
+            side_effect=[
+                "bridge100: flags=8a63<UP,BROADCAST,RUNNING> mtu 1500\n",
+                "2:0:ab:c:0:2 Vlan1 vmenet0 644 flags=0<>\n"
+                "02:00:ab:0c:00:02 Vlan20 vmenet0 644 flags=0<>\n\n",
+            ],
+        ):
+            snapshot = MODULE.get_interface_snapshot()
+
+        self.assertEqual(snapshot.errors, [])
+
 
 if __name__ == "__main__":
     unittest.main()
